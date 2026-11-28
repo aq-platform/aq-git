@@ -2,6 +2,8 @@ use super::socket::{Admission, serve_connection};
 use super::*;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
+const RUNTIME_DIR: &str = "/run/aq-git";
+
 pub(super) fn run_server(
     args: Args,
     state: Option<StateRoot>,
@@ -17,13 +19,14 @@ pub(super) fn run_server(
         args.credential_profiles,
     )?;
     let service = Arc::new(service);
+    let runtime_dir = std::path::Path::new(RUNTIME_DIR);
     let git_http = args
         .git_http_socket
         .as_deref()
-        .map(|path| start_git_http(path, service.clone()))
+        .map(|path| start_git_http(path, service.clone(), runtime_dir))
         .transpose()?;
     let sweeper = start_temp_pack_sweeper(service.clone())?;
-    let served = runtime.block_on(serve(socket, service));
+    let served = runtime.block_on(serve(socket, service, runtime_dir));
     sweeper.stop();
     if let Some((server, path, identity)) = git_http {
         stop_git_http(server, &path, identity);
@@ -82,16 +85,14 @@ fn start_temp_pack_sweeper(
 async fn serve(
     path: &std::path::Path,
     service: Arc<RepositoryService>,
+    runtime_dir: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = absolute_path(path)?;
     let path = path.as_path();
-    remove_stale_socket(path, &service).await?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let listener = tokio::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let listener = bind_service_socket(path, &service, runtime_dir).await?;
     let bound_metadata = std::fs::symlink_metadata(path)?;
-    service.root.write_json("service-socket.json",&json!({"active":true,"path":path,"device":bound_metadata.dev(),"inode":bound_metadata.ino()}))?;
     let connections = Arc::new(tokio::sync::Semaphore::new(64));
     let admission = Admission::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -127,6 +128,21 @@ async fn serve(
     service.root.write_json("service-socket.json",&json!({"active":false,"path":path,"device":bound_metadata.dev(),"inode":bound_metadata.ino()}))?;
     Ok(())
 }
+async fn bind_service_socket(
+    path: &std::path::Path,
+    service: &RepositoryService,
+    runtime_dir: &std::path::Path,
+) -> CliResult<tokio::net::UnixListener> {
+    remove_stale_socket(path, service, runtime_dir).await?;
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let bound = std::fs::symlink_metadata(path)?;
+    service.root.write_json(
+        "service-socket.json",
+        &json!({"active":true,"path":path,"device":bound.dev(),"inode":bound.ino()}),
+    )?;
+    Ok(listener)
+}
 fn absolute_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
     Ok(if path.is_absolute() {
         path.to_path_buf()
@@ -134,7 +150,11 @@ fn absolute_path(path: &std::path::Path) -> std::io::Result<PathBuf> {
         std::env::current_dir()?.join(path)
     })
 }
-async fn remove_stale_socket(path: &std::path::Path, service: &RepositoryService) -> CliResult<()> {
+async fn remove_stale_socket(
+    path: &std::path::Path,
+    service: &RepositoryService,
+    runtime_dir: &std::path::Path,
+) -> CliResult<()> {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return Ok(());
     };
@@ -150,15 +170,20 @@ async fn remove_stale_socket(path: &std::path::Path, service: &RepositoryService
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
         _ => return Err("Refusing to replace a live or unverified socket".into()),
     }
-    let owner: Option<serde_json::Value> = service.root.read_json("service-socket.json")?;
-    if !owner
-        .as_ref()
-        .is_some_and(|o| o["active"] == true && owns_socket(o, path, &metadata))
-    {
-        return Err("Stale socket is not recorded as owned by this state root".into());
+    if !in_runtime_dir(path, runtime_dir) {
+        let owner: Option<serde_json::Value> = service.root.read_json("service-socket.json")?;
+        if !owner
+            .as_ref()
+            .is_some_and(|o| o["active"] == true && owns_socket(o, path, &metadata))
+        {
+            return Err("Stale socket is not recorded as owned by this state root".into());
+        }
     }
+    unlink_unchanged_socket(path, &metadata)
+}
+fn unlink_unchanged_socket(path: &std::path::Path, metadata: &std::fs::Metadata) -> CliResult<()> {
     let rechecked = std::fs::symlink_metadata(path)?;
-    if identity(&rechecked) != identity(&metadata) {
+    if identity(&rechecked) != identity(metadata) {
         return Err("Socket changed during ownership verification".into());
     }
     std::fs::remove_file(path)?;
@@ -167,10 +192,12 @@ async fn remove_stale_socket(path: &std::path::Path, service: &RepositoryService
 /// The running endpoint, its socket path and the (device, inode) it bound.
 type GitHttpHandle = (aq_git_core::git_http::GitHttpServer, PathBuf, (u64, u64));
 /// Binds the Git smart-HTTP socket with the same ownership rules as the JSON
-/// socket: only a stale socket this state root recorded may be replaced.
+/// socket: stale sockets in the private runtime directory may be replaced even
+/// when their recorded identity was lost or changed across a reboot.
 fn start_git_http(
     path: &std::path::Path,
     service: Arc<RepositoryService>,
+    runtime_dir: &std::path::Path,
 ) -> Result<GitHttpHandle, Box<dyn std::error::Error>> {
     let path = absolute_path(path)?;
     if let Ok(metadata) = std::fs::symlink_metadata(&path) {
@@ -183,14 +210,19 @@ fn start_git_http(
         ) {
             return Err("Refusing to replace a live or unverified socket".into());
         }
-        let owner: Option<serde_json::Value> = service.root.read_json("git-http-socket.json")?;
-        if !owner
-            .as_ref()
-            .is_some_and(|o| owns_socket(o, &path, &metadata))
-        {
-            return Err("Stale Git HTTP socket is not recorded as owned by this state root".into());
+        if !in_runtime_dir(&path, runtime_dir) {
+            let owner: Option<serde_json::Value> =
+                service.root.read_json("git-http-socket.json")?;
+            if !owner
+                .as_ref()
+                .is_some_and(|o| owns_socket(o, &path, &metadata))
+            {
+                return Err(
+                    "Stale Git HTTP socket is not recorded as owned by this state root".into(),
+                );
+            }
         }
-        std::fs::remove_file(&path)?;
+        unlink_unchanged_socket(&path, &metadata)?;
     }
     let listener = std::os::unix::net::UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -216,6 +248,15 @@ fn stop_git_http(
     }
 }
 
+fn in_runtime_dir(path: &std::path::Path, runtime_dir: &std::path::Path) -> bool {
+    // Compare resolved parents, so aliases work but `..` and symlink escapes
+    // cannot extend recovery to a socket outside aq-git's runtime directory.
+    path.parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .zip(std::fs::canonicalize(runtime_dir).ok())
+        .is_some_and(|(parent, runtime)| parent == runtime)
+}
+
 fn identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
@@ -226,4 +267,186 @@ fn owns_socket(
 ) -> bool {
     owner["path"].as_str() == path.to_str()
         && owner["device"].as_u64().zip(owner["inode"].as_u64()) == Some(identity(metadata))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tokio::io::AsyncReadExt;
+
+    async fn assert_serves(
+        listener: tokio::net::UnixListener,
+        http: &Path,
+        service: Arc<RepositoryService>,
+    ) {
+        let socket = listener
+            .local_addr()
+            .unwrap()
+            .as_pathname()
+            .unwrap()
+            .to_path_buf();
+        let serving = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_connection(stream, service, Admission::new()).await;
+        });
+        let request = decode_request(
+            br#"{"protocol_version":1,"request_id":"restarted","operation":"capabilities","params":{}}"#,
+        ).unwrap();
+        assert!(client(socket, &request).await.unwrap().ok);
+        serving.await.unwrap();
+
+        let mut stream = tokio::net::UnixStream::connect(http).await.unwrap();
+        stream
+            .write_all(b"GET /x/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        // A request without a grant reaches the HTTP handler and is rejected.
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn stopped_server_sockets_rebind_and_serve_without_matching_records() {
+        for missing_records in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let runtime = temp.path().join("run");
+            std::fs::create_dir(&runtime).unwrap();
+            let socket = runtime.join("central.sock");
+            let http = runtime.join("git-http.sock");
+            let state = temp.path().join("state");
+            let service = Arc::new(RepositoryService::open(&state).unwrap());
+            let (server, _, _) = start_git_http(&http, service.clone(), &runtime).unwrap();
+            let listener = bind_service_socket(&socket, &service, &runtime)
+                .await
+                .unwrap();
+            // Stop both listeners without unlinking, as after an unclean shutdown.
+            drop(listener);
+            server.stop();
+            for (path, record) in [
+                (&socket, "service-socket.json"),
+                (&http, "git-http-socket.json"),
+            ] {
+                assert_eq!(
+                    std::os::unix::net::UnixStream::connect(path)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                );
+                if missing_records {
+                    std::fs::remove_file(state.join(record)).unwrap();
+                } else {
+                    let metadata = std::fs::symlink_metadata(path).unwrap();
+                    // Simulate a device changing across a boot and an inactive record.
+                    service.root.write_json(record, &json!({"active":false,"path":path,"device":metadata.dev().wrapping_add(1),"inode":metadata.ino()})).unwrap();
+                }
+            }
+            drop(service);
+            let service = Arc::new(RepositoryService::open(&state).unwrap());
+            let (server, path, bound) = start_git_http(&http, service.clone(), &runtime).unwrap();
+            let listener = bind_service_socket(&socket, &service, &runtime)
+                .await
+                .unwrap();
+            for (path, record) in [
+                (&socket, "service-socket.json"),
+                (&http, "git-http-socket.json"),
+            ] {
+                let owner = service
+                    .root
+                    .read_json::<serde_json::Value>(record)
+                    .unwrap()
+                    .unwrap();
+                assert!(owns_socket(
+                    &owner,
+                    path,
+                    &std::fs::symlink_metadata(path).unwrap()
+                ));
+                assert_eq!(
+                    std::fs::symlink_metadata(path)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+            assert_eq!(
+                service
+                    .root
+                    .read_json::<serde_json::Value>("service-socket.json")
+                    .unwrap()
+                    .unwrap()["active"],
+                true
+            );
+            assert_serves(listener, &http, service).await;
+            stop_git_http(server, &path, bound);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_runtime_sockets_are_refused_even_without_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("run");
+        std::fs::create_dir(&runtime).unwrap();
+        let service = Arc::new(RepositoryService::open(temp.path().join("state")).unwrap());
+        for (name, record) in [
+            ("central.sock", "service-socket.json"),
+            ("git-http.sock", "git-http-socket.json"),
+        ] {
+            let path = runtime.join(name);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let before = std::fs::symlink_metadata(&path).unwrap();
+            let error = if record == "service-socket.json" {
+                bind_service_socket(&path, &service, &runtime)
+                    .await
+                    .err()
+                    .unwrap()
+            } else {
+                start_git_http(&path, service.clone(), &runtime)
+                    .err()
+                    .unwrap()
+            };
+            assert!(
+                error.to_string().contains("live or unverified socket"),
+                "{error}"
+            );
+            assert_eq!(
+                identity(&std::fs::symlink_metadata(&path).unwrap()),
+                identity(&before)
+            );
+            assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+            drop(listener);
+        }
+    }
+
+    #[tokio::test]
+    async fn unowned_stale_sockets_outside_runtime_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().join("run");
+        std::fs::create_dir(&runtime).unwrap();
+        std::os::unix::fs::symlink(temp.path(), runtime.join("outside")).unwrap();
+        let service = Arc::new(RepositoryService::open(temp.path().join("state")).unwrap());
+        for path in [
+            temp.path().join("direct.sock"),
+            runtime.join("../escape.sock"),
+            runtime.join("outside/symlink.sock"),
+        ] {
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let before = std::fs::symlink_metadata(&path).unwrap();
+            drop(listener);
+            let json_error = bind_service_socket(&path, &service, &runtime)
+                .await
+                .unwrap_err();
+            let http_error = start_git_http(&path, service.clone(), &runtime)
+                .err()
+                .unwrap();
+            assert!(json_error.to_string().contains("not recorded as owned"));
+            assert!(http_error.to_string().contains("not recorded as owned"));
+            assert_eq!(
+                identity(&std::fs::symlink_metadata(&path).unwrap()),
+                identity(&before)
+            );
+        }
+    }
 }
