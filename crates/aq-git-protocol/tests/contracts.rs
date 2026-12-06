@@ -328,7 +328,7 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     }
     assert_eq!(
         operations.len(),
-        34,
+        35,
         "update fixture catalogue when operation list changes"
     );
     assert_error_examples(&root, &catalog);

@@ -19,6 +19,7 @@
       "tree",
       "diff",
       "diff.patch",
+      "blob",
       "contains",
       "query.batch",
       "workspace.create",

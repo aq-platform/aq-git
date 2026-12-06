@@ -1,0 +1,13 @@
+{
+  "protocol_version": 1,
+  "request_id": "blob-example",
+  "ok": true,
+  "result": {
+    "oid": {
+      "algorithm": "sha1",
+      "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "size": 12,
+    "content_base64": "eyJvayI6dHJ1ZX0K"
+  }
+}

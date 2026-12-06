@@ -352,9 +352,8 @@ impl RepositoryManager {
             "repo.binding" | "repo.inspect" | "repo.show" => Ok(serde_json::to_value(b)?),
             "repo.sync" => self.sync_shared(r, &b),
             "repo.observation" => self.observation(r, &b),
-            "inspect" | "tree" | "diff" | "diff.patch" | "contains" | "batch" | "query.batch" => {
-                self.query(r, &b)
-            }
+            "inspect" | "tree" | "diff" | "diff.patch" | "blob" | "contains" | "batch"
+            | "query.batch" => self.query(r, &b),
             _ => Err(Error::new(
                 "unsupported_feature",
                 "Repository operation is not enabled",
@@ -366,7 +365,7 @@ mod binding;
 mod queries;
 mod registration;
 mod sync;
-pub use queries::DIFF_PATCH_MAX_BYTES;
+pub use queries::{BLOB_MAX_BYTES, DIFF_PATCH_MAX_BYTES};
 pub use registration::validate_sensitive_input;
 
 pub const OPERATIONS: &[&str] = &[
@@ -379,6 +378,7 @@ pub const OPERATIONS: &[&str] = &[
     "tree",
     "diff",
     "diff.patch",
+    "blob",
     "contains",
     "query.batch",
 ];
@@ -419,6 +419,7 @@ fn validate_parameters(r: &Request) -> Result<()> {
         "tree" => &["oid", "limit", "recursive"],
         "diff" => &["base", "target", "limit"],
         "diff.patch" => &["base", "target", "max_bytes"],
+        "blob" => &["commit", "path", "max_bytes"],
         "contains" => &["ancestor", "descendant"],
         "batch" | "query.batch" => &["items"],
         _ => {

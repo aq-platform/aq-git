@@ -1,0 +1,14 @@
+{
+  "protocol_version": 1,
+  "request_id": "blob-example",
+  "operation": "blob",
+  "params": {
+    "commit": {
+      "algorithm": "sha1",
+      "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "path": ".aq/research/output.json",
+    "max_bytes": 1048576
+  },
+  "repository_id": "11111111-1111-4111-8111-111111111111"
+}
