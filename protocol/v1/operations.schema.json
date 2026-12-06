@@ -409,6 +409,29 @@
         "target"
       ]
     },
+    "blob": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/oid"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      },
+      "required": [
+        "commit",
+        "path",
+        "max_bytes"
+      ]
+    },
     "contains": {
       "type": "object",
       "additionalProperties": false,

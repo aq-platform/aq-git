@@ -34,6 +34,8 @@ fn oid(s: &str) -> Value {
 }
 #[path = "repository/binding_recovery.rs"]
 mod binding_recovery;
+#[path = "repository/blob.rs"]
+mod blob;
 #[path = "repository/diff_patch.rs"]
 mod diff_patch;
 #[path = "repository/exact_reads.rs"]

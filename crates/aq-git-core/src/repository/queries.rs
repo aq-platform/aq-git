@@ -1,6 +1,7 @@
 mod batch;
 mod objects;
 use super::*;
+pub use objects::BLOB_MAX_BYTES;
 fn make_cache_room(cache: &mut Cache, size: usize) {
     while cache.bytes + size > 16 * 1024 * 1024 || cache.entries.len() >= 4096 {
         let Some((_, k)) = cache.order.pop_first() else {
@@ -40,6 +41,7 @@ fn validate_query_options(r: &Request) -> Result<()> {
         "tree" => &["oid", "limit", "recursive"],
         "diff" => &["base", "target", "limit"],
         "diff.patch" => &["base", "target", "max_bytes"],
+        "blob" => &["commit", "path", "max_bytes"],
         "contains" => &["ancestor", "descendant"],
         "batch" | "query.batch" => &["items"],
         _ => return Err(Error::new("invalid_request", "Unknown exact query")),
@@ -103,6 +105,10 @@ impl RepositoryManager {
         if r.operation == "diff.patch" {
             // Patch bytes can far exceed the 64 KiB cached-answer bound; recompute each time.
             return self.diff_patch(r, b);
+        }
+        if r.operation == "blob" {
+            // File content (up to 1 MiB) exceeds the 64 KiB cached-answer bound; read each time.
+            return self.compute(r, b);
         }
         let key = format!(
             "{}:{}:{}:{}",

@@ -1,0 +1,11 @@
+{
+  "protocol_version": 1,
+  "request_id": "error-example",
+  "ok": false,
+  "error": {
+    "code": "too_large",
+    "message": "Too large",
+    "details": {},
+    "retry": "manual"
+  }
+}

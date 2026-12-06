@@ -1,0 +1,11 @@
+{
+  "protocol_version": 1,
+  "request_id": "error-example",
+  "ok": false,
+  "error": {
+    "code": "not_found",
+    "message": "Not found",
+    "details": {},
+    "retry": "manual"
+  }
+}

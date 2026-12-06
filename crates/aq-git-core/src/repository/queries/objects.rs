@@ -15,6 +15,7 @@ impl RepositoryManager {
             "inspect" => self.query_inspect(b, p),
             "tree" => self.query_tree(b, p),
             "diff" => self.query_diff(b, p),
+            "blob" => self.query_blob(b, p),
             _ => Err(Error::new("unsupported_feature", "Unknown query")),
         }
     }
@@ -108,6 +109,79 @@ impl RepositoryManager {
         }
         Ok(json!({"entries":entries,"truncated":truncated}))
     }
+    /// One regular file at an exact commit, resolved by walking trees through the persistent
+    /// object readers (no pathspec interpretation). Never partial: an oversized file is refused
+    /// with its size and no content.
+    fn query_blob(&self, b: &Binding, p: &Value) -> Result<Value> {
+        let pool = self.pool_path(&b.repository_id);
+        let commit = oid(p, "commit")?;
+        let max_bytes = p
+            .get("max_bytes")
+            .ok_or_else(|| Error::new("invalid_request", "max_bytes required"))?
+            .as_u64()
+            .ok_or_else(|| Error::new("invalid_request", "Invalid query option type"))?;
+        if max_bytes == 0 || max_bytes > BLOB_MAX_BYTES as u64 {
+            return Err(Error::new(
+                "limit_exceeded",
+                format!("Blob max_bytes must be 1..{BLOB_MAX_BYTES}"),
+            )
+            .details(json!({"max_bytes":BLOB_MAX_BYTES})));
+        }
+        let requested = p["path"]
+            .as_str()
+            .ok_or_else(|| Error::new("invalid_request", "path required"))?;
+        let components = blob_path(requested)?;
+        let (kind, bytes) = self.readers.object(&self.runner, &pool, &commit, 65536)?;
+        if kind != "commit" {
+            return Err(Error::new("invalid_request", "Expected commit object"));
+        }
+        let mut mode = "40000".to_owned();
+        let mut current = bytes
+            .strip_prefix(b"tree ")
+            .and_then(|rest| rest.get(..40))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .ok_or_else(|| Error::new("git_failed", "Malformed commit object"))?
+            .to_owned();
+        for name in components {
+            if mode != "40000" {
+                return Err(blob_not_found(requested));
+            }
+            let (kind, tree) =
+                self.readers
+                    .object(&self.runner, &pool, &current, BLOB_TREE_MAX_BYTES)?;
+            if kind != "tree" {
+                return Err(Error::new("git_failed", "Expected tree object"));
+            }
+            (mode, current) = find_tree_entry(&tree, name.as_bytes())?
+                .ok_or_else(|| blob_not_found(requested))?;
+        }
+        if !matches!(mode.as_str(), "100644" | "100755") {
+            return Err(
+                Error::new("not_a_file", "Path is not a regular file at that commit")
+                    .details(json!({"path":requested,"mode":mode})),
+            );
+        }
+        let content = match self
+            .readers
+            .object(&self.runner, &pool, &current, max_bytes as usize)
+        {
+            Ok((_, content)) => content,
+            Err(e) if e.code == "limit_exceeded" => {
+                let size = self.git(
+                    &b.repository_id,
+                    vec!["cat-file".into(), "-s".into(), current.clone()],
+                )?;
+                let size = String::from_utf8_lossy(&size).trim().parse::<u64>().ok();
+                return Err(Error::new(
+                    "too_large",
+                    "File exceeds max_bytes; no content is returned",
+                )
+                .details(json!({"oid":typed(&current),"size":size,"max_bytes":max_bytes})));
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(json!({"oid":typed(&current),"size":content.len(),"content_base64":base64(&content)}))
+    }
     fn query_diff(&self, b: &Binding, p: &Value) -> Result<Value> {
         let id = &b.repository_id;
         let base = oid(p, "base")?;
@@ -149,6 +223,58 @@ impl RepositoryManager {
         }
         Ok(json!({"entries":entries,"truncated":truncated}))
     }
+}
+
+/// Largest file a `blob` answer may carry (1 MiB).
+pub const BLOB_MAX_BYTES: usize = 1024 * 1024;
+/// Largest tree object `blob` reads while resolving a path.
+const BLOB_TREE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+fn blob_not_found(path: &str) -> Error {
+    Error::new("not_found", "No such path at that commit").details(json!({"path":path}))
+}
+
+/// Split a repository-relative path into exact tree entry names.
+fn blob_path(path: &str) -> Result<Vec<&str>> {
+    let invalid = || {
+        Error::new(
+            "invalid_request",
+            "path must be a relative file path without empty, '.' or '..' components",
+        )
+    };
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err(invalid());
+    }
+    let components = path.split('/').collect::<Vec<_>>();
+    if components
+        .iter()
+        .any(|c| c.is_empty() || *c == "." || *c == "..")
+    {
+        return Err(invalid());
+    }
+    Ok(components)
+}
+
+/// Find `name` in a raw tree object (`<mode> <name>\0<20-byte id>` entries).
+fn find_tree_entry(tree: &[u8], name: &[u8]) -> Result<Option<(String, String)>> {
+    let malformed = || Error::new("git_failed", "Malformed tree object");
+    let mut rest = tree;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|x| *x == b' ').ok_or_else(malformed)?;
+        let nul = rest.iter().position(|x| *x == 0).ok_or_else(malformed)?;
+        if nul < space || rest.len() < nul + 21 {
+            return Err(malformed());
+        }
+        if &rest[space + 1..nul] == name {
+            let mode = std::str::from_utf8(&rest[..space]).map_err(|_| malformed())?;
+            return Ok(Some((
+                mode.to_owned(),
+                hex::encode(&rest[nul + 1..nul + 21]),
+            )));
+        }
+        rest = &rest[nul + 21..];
+    }
+    Ok(None)
 }
 
 fn parse_tree_entry(entry: &[u8]) -> Result<Value> {
