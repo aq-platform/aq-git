@@ -416,7 +416,7 @@ fn validate_parameters(r: &Request) -> Result<()> {
         "repo.sync" => &["refs", "min_started_at_ms"],
         "repo.observation" => &["refs", "max_age_ms"],
         "inspect" => &["oid"],
-        "tree" => &["oid", "limit", "recursive"],
+        "tree" => &["oid", "limit", "recursive", "entry"],
         "diff" => &["base", "target", "limit"],
         "diff.patch" => &["base", "target", "max_bytes"],
         "blob" => &["commit", "path", "max_bytes"],

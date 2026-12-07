@@ -38,7 +38,7 @@ fn typed(hex: &str) -> Value {
 fn validate_query_options(r: &Request) -> Result<()> {
     let allowed: &[&str] = match r.operation.as_str() {
         "inspect" => &["oid"],
-        "tree" => &["oid", "limit", "recursive"],
+        "tree" => &["oid", "limit", "recursive", "entry"],
         "diff" => &["base", "target", "limit"],
         "diff.patch" => &["base", "target", "max_bytes"],
         "blob" => &["commit", "path", "max_bytes"],

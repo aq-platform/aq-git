@@ -333,3 +333,27 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     );
     assert_error_examples(&root, &catalog);
 }
+
+#[test]
+fn literal_tree_entry_schema_preserves_legacy_and_requires_unambiguous_options() {
+    let (_, catalog) = catalog();
+    let schema = &catalog.0["operations.schema.json"]["$defs"]["tree"];
+    let object = serde_json::json!({"algorithm":"sha1","hex":"a".repeat(40)});
+    for params in [
+        serde_json::json!({"oid":object}),
+        serde_json::json!({"oid":object,"recursive":true,"limit":100}),
+        serde_json::json!({"oid":object,"entry":{"encoding":"utf8","value":"*?[a]"},"limit":1}),
+        serde_json::json!({"oid":object,"entry":{"encoding":"hex","value":"ff"},"limit":1}),
+    ] {
+        assert!(catalog.check(schema, &params, "operations.schema.json"));
+    }
+    for params in [
+        serde_json::json!({"oid":object,"entry":{"encoding":"utf8","value":"a"}}),
+        serde_json::json!({"oid":object,"entry":{"encoding":"utf8","value":"a"},"limit":2}),
+        serde_json::json!({"oid":object,"entry":{"encoding":"utf8","value":"a"},"limit":1,"recursive":false}),
+        serde_json::json!({"oid":object,"entry":{"encoding":"unknown","value":"a"},"limit":1}),
+        serde_json::json!({"oid":object,"entry":{"encoding":"utf8","value":"a","extra":true},"limit":1}),
+    ] {
+        assert!(!catalog.check(schema, &params, "operations.schema.json"));
+    }
+}

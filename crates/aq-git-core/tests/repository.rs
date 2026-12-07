@@ -40,6 +40,8 @@ mod blob;
 mod diff_patch;
 #[path = "repository/exact_reads.rs"]
 mod exact_reads;
+#[path = "repository/tree_entry.rs"]
+mod tree_entry;
 #[test]
 fn registration_replay_and_binding_validation() {
     let t = tempfile::tempdir().unwrap();

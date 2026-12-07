@@ -82,6 +82,9 @@ impl RepositoryManager {
     fn query_tree(&self, b: &Binding, p: &Value) -> Result<Value> {
         let id = &b.repository_id;
         let object = oid(p, "oid")?;
+        if p.get("entry").is_some() {
+            return self.query_tree_entry(b, p, &object);
+        }
         let limit = p["limit"].as_u64().unwrap_or(100);
         if limit == 0 || limit > 1000 {
             return Err(Error::new("limit_exceeded", "Tree limit must be 1..1000"));
@@ -108,6 +111,49 @@ impl RepositoryManager {
             entries.push(parse_tree_entry(entry)?);
         }
         Ok(json!({"entries":entries,"truncated":truncated}))
+    }
+    /// Read metadata only: never interpret the component as a pathspec or follow its OID.
+    fn query_tree_entry(&self, b: &Binding, p: &Value, object: &str) -> Result<Value> {
+        if p["limit"] != json!(1) || p.get("recursive").is_some() {
+            return Err(Error::new(
+                "invalid_request",
+                "entry requires limit:1 and no recursive option",
+            ));
+        }
+        let name = literal_tree_name(&p["entry"])?;
+        let pool = self.pool_path(&b.repository_id);
+        let (kind, mut bytes) =
+            self.readers
+                .object(&self.runner, &pool, object, BLOB_TREE_MAX_BYTES)?;
+        if kind == "commit" {
+            let end = bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or_else(|| Error::new("git_failed", "Incomplete commit tree header"))?;
+            let tree = &bytes[..end];
+            let tree = tree
+                .strip_prefix(b"tree ")
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .ok_or_else(|| Error::new("git_failed", "Malformed commit tree header"))?;
+            let tree = oid(&json!({"oid":typed(tree)}), "oid")
+                .map_err(|_| Error::new("git_failed", "Malformed commit tree OID"))?;
+            let (kind, content) =
+                self.readers
+                    .object(&self.runner, &pool, &tree, BLOB_TREE_MAX_BYTES)?;
+            if kind != "tree" {
+                return Err(Error::new("git_failed", "Expected tree object"));
+            }
+            bytes = content;
+        } else if kind != "tree" {
+            return Err(Error::new(
+                "invalid_request",
+                "Expected commit or tree object",
+            ));
+        }
+        let entries = exact_tree_entry(&bytes, &name)?
+            .into_iter()
+            .collect::<Vec<_>>();
+        Ok(json!({"entries":entries,"truncated":false}))
     }
     /// One regular file at an exact commit, resolved by walking trees through the persistent
     /// object readers (no pathspec interpretation). Never partial: an oversized file is refused
@@ -292,4 +338,74 @@ fn parse_tree_entry(entry: &[u8]) -> Result<Value> {
     Ok(
         json!({"mode":header[0],"type":header[1],"oid":typed(header[2]),"path":path(&entry[tab+1..])}),
     )
+}
+
+// Validate both the envelope and the decoded bytes; hex is a transport encoding only.
+fn literal_tree_name(value: &Value) -> Result<Vec<u8>> {
+    let invalid = || {
+        Error::new(
+            "invalid_request",
+            "entry must encode one literal path component",
+        )
+    };
+    let fields = value.as_object().ok_or_else(invalid)?;
+    if fields.len() != 2 {
+        return Err(invalid());
+    }
+    let text = value["value"].as_str().ok_or_else(invalid)?;
+    if text.len() > 8192 {
+        return Err(invalid());
+    }
+    let bytes = match value["encoding"].as_str() {
+        Some("utf8") => text.as_bytes().to_vec(),
+        Some("hex") => hex::decode(text).map_err(|_| invalid())?,
+        _ => return Err(invalid()),
+    };
+    if bytes.is_empty()
+        || bytes.len() > 4096
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.contains(&0)
+        || bytes.contains(&b'/')
+    {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+/// Validate the complete bounded object before claiming presence or absence.
+fn exact_tree_entry(tree: &[u8], name: &[u8]) -> Result<Option<Value>> {
+    let malformed = || Error::new("git_failed", "Malformed or ambiguous tree object");
+    let mut rest = tree;
+    let mut found = None;
+    let mut names = std::collections::HashSet::new();
+    while !rest.is_empty() {
+        let space = rest.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
+        let nul = rest.iter().position(|b| *b == 0).ok_or_else(malformed)?;
+        if nul <= space + 1 || rest.len() < nul + 21 {
+            return Err(malformed());
+        }
+        let (mode, kind) = match &rest[..space] {
+            b"100644" => ("100644", "blob"),
+            b"100755" => ("100755", "blob"),
+            b"120000" => ("120000", "blob"),
+            b"40000" => ("040000", "tree"),
+            b"160000" => ("160000", "commit"),
+            _ => return Err(malformed()),
+        };
+        let component = &rest[space + 1..nul];
+        if component.contains(&b'/')
+            || component == b"."
+            || component == b".."
+            || !names.insert(component)
+        {
+            return Err(malformed());
+        }
+        if component == name {
+            found = Some(json!({"mode":mode,"type":kind,
+                "oid":typed(&hex::encode(&rest[nul+1..nul+21])),"path":path(component)}));
+        }
+        rest = &rest[nul + 21..];
+    }
+    Ok(found)
 }

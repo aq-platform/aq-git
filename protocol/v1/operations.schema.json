@@ -361,10 +361,55 @@
         },
         "recursive": {
           "type": "boolean"
+        },
+        "entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "encoding": {
+              "enum": [
+                "utf8",
+                "hex"
+              ]
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192
+            }
+          },
+          "required": [
+            "encoding",
+            "value"
+          ]
         }
       },
       "required": [
         "oid"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "entry"
+            ]
+          },
+          "then": {
+            "required": [
+              "limit"
+            ],
+            "properties": {
+              "limit": {
+                "const": 1
+              }
+            },
+            "not": {
+              "required": [
+                "recursive"
+              ]
+            }
+          }
+        }
       ]
     },
     "diff": {
