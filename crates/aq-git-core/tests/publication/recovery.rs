@@ -69,7 +69,7 @@ fn unchanged_old_after_uncertainty_stays_unknown_until_audited_resolution() {
         "unknown"
     );
     assert_eq!(resolved, success(f.service.execute(resolve)));
-    f.service.repositories.runner = GitRunner::new("/usr/bin/git".into());
+    f.service.repositories.runner = GitRunner::new(crate::test_git::executable().into());
     assert_eq!(
         success(f.service.execute(f.publish()))["outcome"],
         "applied"

@@ -1,3 +1,5 @@
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::{
     git::{
         GitRunner,
@@ -18,7 +20,10 @@ fn real_git_probes_cache_exact_fingerprint_and_clean_acknowledged_crash_remnants
     let temp = tempfile::tempdir().unwrap();
     let root = StateRoot::open(temp.path().join("state")).unwrap();
     let executable_path = temp.path().join("git");
-    executable(&executable_path, "#!/bin/sh\nexec /usr/bin/git \"$@\"\n");
+    executable(
+        &executable_path,
+        &crate::test_git::script("#!/bin/sh\nexec @GIT@ \"$@\"\n"),
+    );
     let runner = GitRunner::new(executable_path.clone());
     let op = operation();
     let report = probe(&root, &runner, &op).unwrap();
@@ -35,7 +40,9 @@ fn real_git_probes_cache_exact_fingerprint_and_clean_acknowledged_crash_remnants
     assert_eq!(runner.metrics().spawns, spawns);
     executable(
         &executable_path,
-        "#!/bin/sh\nfor arg do if [ \"$arg\" = --version ]; then printf 'git version 2.42.9\\n'; exit 0; fi; done\nexec /usr/bin/git \"$@\"\n",
+        &crate::test_git::script(
+            "#!/bin/sh\nfor arg do if [ \"$arg\" = --version ]; then printf 'git version 2.42.9\\n'; exit 0; fi; done\nexec @GIT@ \"$@\"\n",
+        ),
     );
     assert!(cached_report(&root, &runner).unwrap().is_none());
     assert_eq!(
@@ -50,7 +57,9 @@ fn incomplete_git_and_ignored_expected_old_leases_are_not_advertised() {
     let fake = temp.path().join("incomplete-git");
     executable(
         &fake,
-        "#!/bin/sh\nfor arg do if [ \"$arg\" = --batch-command ]; then printf 'incomplete framing\\n'; exit 0; fi; done\nexec /usr/bin/git \"$@\"\n",
+        &crate::test_git::script(
+            "#!/bin/sh\nfor arg do if [ \"$arg\" = --batch-command ]; then printf 'incomplete framing\\n'; exit 0; fi; done\nexec @GIT@ \"$@\"\n",
+        ),
     );
     let runner = GitRunner::new(fake);
     assert_eq!(
@@ -65,7 +74,9 @@ fn incomplete_git_and_ignored_expected_old_leases_are_not_advertised() {
     let fake = temp.path().join("lease-ignoring-git");
     executable(
         &fake,
-        "#!/bin/bash\nargs=()\nfor arg in \"$@\"; do case \"$arg\" in --force-with-lease=*) ;; *) args+=(\"$arg\");; esac; done\nexec /usr/bin/git \"${args[@]}\"\n",
+        &crate::test_git::script(
+            "#!/bin/bash\nargs=()\nfor arg in \"$@\"; do case \"$arg\" in --force-with-lease=*) ;; *) args+=(\"$arg\");; esac; done\nexec @GIT@ \"${args[@]}\"\n",
+        ),
     );
     let runner = GitRunner::new(fake);
     let error = probe(&root, &runner, &operation()).unwrap_err();
@@ -81,7 +92,7 @@ fn incomplete_git_and_ignored_expected_old_leases_are_not_advertised() {
 fn unowned_probe_directories_and_invalid_cached_reports_fail_closed() {
     let temp = tempfile::tempdir().unwrap();
     let root = StateRoot::open(temp.path().join("state")).unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     let op = operation();
     let unowned = root.create_dir(format!("probes/{op}")).unwrap();
     fs::write(unowned.join("preserve"), "unrelated private files").unwrap();

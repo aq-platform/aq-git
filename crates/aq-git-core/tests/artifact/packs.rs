@@ -30,10 +30,10 @@ fn import_killed_mid_index_pack_leaves_no_temporary_pack_in_pool() {
     // aq-git kills the process group at the request deadline.
     fs::write(
         &script,
-        format!(
-            "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = unbundle ]; then\n    objects=\"${{GIT_OBJECT_DIRECTORY:-$PWD/objects}}\"\n    sleep 600 | /usr/bin/git index-pack --stdin &\n    i=0\n    while [ $i -lt 2000 ]; do\n      for tmp in \"$objects\"/pack/tmp_pack_*; do\n        if [ -f \"$tmp\" ]; then printf '%s\\n' \"$tmp\" >'{}'; wait; exit 1; fi\n      done\n      sleep 0.01; i=$((i+1))\n    done\n    exit 1\n  fi\ndone\nexec /usr/bin/git \"$@\"\n",
+        crate::test_git::script(format!(
+            "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = unbundle ]; then\n    objects=\"${{GIT_OBJECT_DIRECTORY:-$PWD/objects}}\"\n    sleep 600 | @GIT@ index-pack --stdin &\n    i=0\n    while [ $i -lt 2000 ]; do\n      for tmp in \"$objects\"/pack/tmp_pack_*; do\n        if [ -f \"$tmp\" ]; then printf '%s\\n' \"$tmp\" >'{}'; wait; exit 1; fi\n      done\n      sleep 0.01; i=$((i+1))\n    done\n    exit 1\n  fi\ndone\nexec @GIT@ \"$@\"\n",
             marker.display()
-        ),
+        )),
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
@@ -55,7 +55,9 @@ fn import_killed_mid_index_pack_leaves_no_temporary_pack_in_pool() {
         Vec::<PathBuf>::new()
     );
     // The pending operation replays through a fresh staging directory.
-    f.receiver = RepositoryService::from_state_root_with_git(state, "/usr/bin/git".into()).unwrap();
+    f.receiver =
+        RepositoryService::from_state_root_with_git(state, crate::test_git::executable().into())
+            .unwrap();
     import.deadline_ms = None;
     assert_eq!(run(&f.receiver, import)["source"], oid(&f.second));
     assert_eq!(

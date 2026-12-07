@@ -36,9 +36,9 @@ impl GitGate {
         let resume = wrapper.with_extension("resume");
         std::fs::write(
             &wrapper,
-            format!(
-                "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = '{command}' ] && /bin/mkdir \"$0.claim\" 2>/dev/null; then\n    : > \"$0.entered\"\n    while [ ! -e \"$0.resume\" ]; do /bin/sleep 0.005; done\n    break\n  fi\ndone\nexec /usr/bin/git \"$@\"\n"
-            ),
+            crate::test_git::script(format!(
+                "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = '{command}' ] && /bin/mkdir \"$0.claim\" 2>/dev/null; then\n    : > \"$0.entered\"\n    while [ ! -e \"$0.resume\" ]; do /bin/sleep 0.005; done\n    break\n  fi\ndone\nexec @GIT@ \"$@\"\n"
+            )),
         )
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();

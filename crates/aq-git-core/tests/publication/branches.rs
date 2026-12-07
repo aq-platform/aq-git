@@ -62,7 +62,7 @@ fn replace_is_refused_for_exact_targets_and_unscoped_branches_before_git() {
 #[test]
 fn target_prefixes_must_be_central_branch_namespaces() {
     let temp = tempfile::tempdir().unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     for (mode, prefix) in [
         ("central", "refs/heads/"),
         ("central", "refs/heads/aq"),
@@ -251,7 +251,7 @@ fn ref_delete_lease_mismatch_is_refused_without_effect() {
 #[test]
 fn ref_delete_requires_central_binding_with_remote() {
     let temp = tempfile::tempdir().unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let repo = uuid::Uuid::new_v4().to_string();
     success(service.execute(request(
         &repo,

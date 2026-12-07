@@ -15,7 +15,7 @@ use std::{
 };
 
 fn git_in(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
+    Command::new(crate::test_git::executable())
         .args([
             "-c",
             "user.name=Worker",

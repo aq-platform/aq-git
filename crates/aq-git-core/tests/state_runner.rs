@@ -1,3 +1,5 @@
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::{
     git::{GitLimits, GitRunner},
     state::{RetentionRecord, RetentionRef, RetentionState, StateRoot},
@@ -15,7 +17,7 @@ mod durability;
 #[test]
 fn real_git_scrubbed_and_metrics() {
     let dir = tempfile::tempdir().unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     let out = runner.run(dir.path(), &["--version".into()]).unwrap();
     assert!(out.status.success());
     assert!(out.stdout.starts_with(b"git version"));
@@ -54,7 +56,7 @@ fn bounded_runner_timeout_output_and_spawn() {
 #[test]
 fn git_input_and_environment_are_explicit() {
     let dir = tempfile::tempdir().unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     let out = runner
         .run_with(
             dir.path(),
@@ -118,7 +120,7 @@ fn streamed_output_and_managed_disk_budgets() {
 fn request_deadlines_nest_and_refuse_before_spawn() {
     use aq_git_core::git::{DeadlineScope, remaining_deadline};
     let dir = tempfile::tempdir().unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     assert!(remaining_deadline().is_none());
     {
         let _outer = DeadlineScope::new(Duration::ZERO);
@@ -221,7 +223,7 @@ fn executable_replacement_requires_fresh_runner_and_behavior_reprobe() {
     let script = temp.path().join("git");
     std::fs::write(
         &script,
-        "#!/bin/sh\n# initial installation\nexec /usr/bin/git \"$@\"\n",
+        crate::test_git::script("#!/bin/sh\n# initial installation\nexec @GIT@ \"$@\"\n"),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -236,7 +238,7 @@ fn executable_replacement_requires_fresh_runner_and_behavior_reprobe() {
     let replacement = temp.path().join("replacement");
     std::fs::write(
         &replacement,
-        "#!/bin/sh\n# updated installation\nexec /usr/bin/git \"$@\"\n",
+        crate::test_git::script("#!/bin/sh\n# updated installation\nexec @GIT@ \"$@\"\n"),
     )
     .unwrap();
     std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -301,7 +303,7 @@ fn event_driven_fallback_handles_bidirectional_pipe_pressure_and_timeout() {
 #[test]
 fn controlled_pack_profile_is_bounded() {
     let temp = tempfile::tempdir().unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     for (name, value) in [
         ("pack.threads", "2\n"),
         ("pack.windowMemory", "16m\n"),

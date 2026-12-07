@@ -49,7 +49,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "REMOTE_ADDR": "127.0.0.1",
         }
         output = subprocess.run(
-            ["/usr/bin/git", "http-backend"], input=body,
+            [sys.argv[2], "http-backend"], input=body,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, check=True,
         ).stdout
         headers, body = output.split(b"\r\n\r\n", 1)

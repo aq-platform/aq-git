@@ -1,15 +1,8 @@
 use super::*;
 use std::io::Write;
 
-fn git_executable() -> std::path::PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("git"))
-        .find(|path| path.is_absolute() && path.is_file())
-        .expect("real Git executable on PATH")
-}
-
 fn store(pool: &Path, kind: &str, bytes: &[u8]) -> String {
-    let mut child = Command::new(git_executable())
+    let mut child = Command::new(crate::test_git::executable())
         .current_dir(pool)
         .args(["hash-object", "--literally", "-w", "-t", kind, "--stdin"])
         .stdin(std::process::Stdio::piped())
@@ -26,7 +19,7 @@ fn fixture() -> (tempfile::TempDir, RepositoryManager, String) {
     let t = tempfile::tempdir().unwrap();
     let m = RepositoryManager::new(
         Arc::new(StateRoot::open(t.path().join("state")).unwrap()),
-        GitRunner::new(git_executable()),
+        GitRunner::new(crate::test_git::executable().into()),
     );
     let id = uuid::Uuid::new_v4().to_string();
     m.handle(&request(

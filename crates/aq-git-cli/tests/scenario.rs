@@ -1,4 +1,6 @@
 //! A fake AQ transport over the public process/socket protocol, without AQ state.
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -8,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 fn git(path: &Path, args: &[&str]) -> String {
-    let output = Command::new("/usr/bin/git")
+    let output = Command::new(crate::test_git::executable())
         .current_dir(path)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -40,9 +42,9 @@ impl Runtime {
     }
     fn start_with_git(root: PathBuf, socket: PathBuf, git: Option<&Path>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_aq-git"));
-        if let Some(git) = git {
-            command.arg("--git-executable").arg(git);
-        }
+        command
+            .arg("--git-executable")
+            .arg(git.unwrap_or_else(|| test_git::executable()));
         let mut child = command
             .arg("--state-dir")
             .arg(&root)
@@ -233,13 +235,13 @@ fn install_push_gate(temp: &Path, state: &Path, repo: &str) -> PushGate {
     let wrapper = temp.join("gated-git");
     let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
     let pool = state.join(format!("repositories/{repo}/objects.git"));
-    let script = format!(
+    let script = crate::test_git::script(format!(
         r#"#!/bin/sh
 pushing=false
 for arg in "$@"; do if [ "$arg" = push ]; then pushing=true; fi; done
 if [ "$pushing" = true ] && [ "$PWD" = {pool} ]; then
     printf 'push\n' >> {count}
-    /usr/bin/git "$@"
+    @GIT@ "$@"
     status=$?
     if [ "$status" = 0 ] && [ -f {enabled} ]; then
         printf 'ready\n' > {ready}
@@ -247,14 +249,14 @@ if [ "$pushing" = true ] && [ "$PWD" = {pool} ]; then
     fi
     exit "$status"
 fi
-exec /usr/bin/git "$@"
+exec @GIT@ "$@"
 "#,
         pool = quote(&pool),
         count = quote(&count),
         enabled = quote(&enabled),
         ready = quote(&ready),
         blocked = quote(&blocked)
-    );
+    ));
     std::fs::write(&wrapper, script).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     PushGate {

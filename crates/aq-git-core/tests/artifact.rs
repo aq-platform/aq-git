@@ -1,3 +1,7 @@
+#[path = "support/service.rs"]
+mod service_fixture;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::{
     RepositoryService,
     state::{RetentionRecord, RetentionRef, RetentionState},
@@ -11,7 +15,7 @@ use std::{
     process::Command,
 };
 fn git(path: &Path, args: &[&str]) -> String {
-    let out = Command::new("/usr/bin/git")
+    let out = Command::new(crate::test_git::executable())
         .current_dir(path)
         .args(args)
         .env_clear()
@@ -86,8 +90,8 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let remote = temp.path().join("remote");
         let [first, second] = Self::history(&remote, attributes);
-        let source = RepositoryService::open(temp.path().join("source")).unwrap();
-        let receiver = RepositoryService::open(temp.path().join("receiver")).unwrap();
+        let source = crate::service_fixture::open(temp.path().join("source")).unwrap();
+        let receiver = crate::service_fixture::open(temp.path().join("receiver")).unwrap();
         let repo = uuid::Uuid::new_v4().to_string();
         run(
             &source,
@@ -464,7 +468,7 @@ fn validated_snapshot_enters_pool_without_server_repack_and_checks_advertisement
     use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new();
     let script = f._temp.path().join("git-no-local-repack");
-    fs::write(&script,"#!/bin/sh\nis_fetch=0\nis_unbundle=0\nfor arg do [ \"$arg\" != fetch ] || is_fetch=1; [ \"$arg\" != unbundle ] || is_unbundle=1; done\nif [ \"$is_fetch\" = 1 ]; then for arg do case \"$arg\" in */artifacts/quarantine/*) case \"$arg\" in *.bundle) ;; *) printf 'quarantine upload-pack is unavailable\\n' >&2; exit 77;; esac;; esac; done; fi\nif [ \"$is_unbundle\" = 1 ]; then printf 'unbundle\\n' >>\"${0}.calls\"; if [ -f \"${0}.bad-advertisement\" ]; then printf 'unexpected source or ref\\n'; exit 0; fi; fi\nexec /usr/bin/git \"$@\"\n").unwrap();
+    fs::write(&script,crate::test_git::script("#!/bin/sh\nis_fetch=0\nis_unbundle=0\nfor arg do [ \"$arg\" != fetch ] || is_fetch=1; [ \"$arg\" != unbundle ] || is_unbundle=1; done\nif [ \"$is_fetch\" = 1 ]; then for arg do case \"$arg\" in */artifacts/quarantine/*) case \"$arg\" in *.bundle) ;; *) printf 'quarantine upload-pack is unavailable\\n' >&2; exit 77;; esac;; esac; done; fi\nif [ \"$is_unbundle\" = 1 ]; then printf 'unbundle\\n' >>\"${0}.calls\"; if [ -f \"${0}.bad-advertisement\" ]; then printf 'unexpected source or ref\\n'; exit 0; fi; fi\nexec @GIT@ \"$@\"\n")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     f.receiver = RepositoryService::from_state_root_with_git(
         f.receiver.root.as_ref().clone(),

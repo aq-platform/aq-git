@@ -42,7 +42,7 @@ fn diff_patch_returns_exact_verified_bytes_with_explicit_refusals() {
     let remote = t.path().join("remote");
     let [first, second, tree] = create_patch_history(&remote);
     let root = Arc::new(StateRoot::open(t.path().join("state")).unwrap());
-    let m = RepositoryManager::new(root, GitRunner::new("/usr/bin/git".into()));
+    let m = RepositoryManager::new(root, GitRunner::new(crate::test_git::executable().into()));
     let id = uuid::Uuid::new_v4().to_string();
     m.handle(&request(&id,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main"]}))).unwrap();
     m.handle(&request(
@@ -87,7 +87,7 @@ fn create_patch_history(remote: &Path) -> [String; 3] {
     [first, second, tree]
 }
 fn reference_patch(remote: &Path, [first, second]: [&str; 2]) -> Vec<u8> {
-    let expected = Command::new("/usr/bin/git")
+    let expected = Command::new(crate::test_git::executable())
         .current_dir(remote)
         .args([
             "diff",

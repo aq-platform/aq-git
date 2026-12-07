@@ -13,7 +13,7 @@ fn canned_push(f: &mut Fixture, stdout: &str, stderr: &str) -> std::path::PathBu
     std::fs::write(dir.join("out"), stdout).unwrap();
     std::fs::write(dir.join("err"), stderr).unwrap();
     let wrapper = dir.join("git");
-    let script = format!(
+    let script = crate::test_git::script(format!(
         r#"#!/bin/sh
 for arg in "$@"; do
     if [ "$arg" = push ]; then
@@ -24,10 +24,10 @@ for arg in "$@"; do
         exit 1
     fi
 done
-exec /usr/bin/git "$@"
+exec @GIT@ "$@"
 "#,
         d = dir.display()
-    );
+    ));
     std::fs::write(&wrapper, script).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     f.service.repositories.runner = GitRunner::new(wrapper);
@@ -241,7 +241,7 @@ fn replay_preserves_result_bytes_lease_and_retention_without_redispatch() {
             .is_empty()
     );
     // A later, separately identified operation can still publish: the hold was released.
-    f.service.repositories.runner = GitRunner::new("/usr/bin/git".into());
+    f.service.repositories.runner = GitRunner::new(crate::test_git::executable().into());
     assert_eq!(
         success(f.service.execute(f.publish()))["outcome"],
         "applied"
@@ -286,7 +286,7 @@ fn reopen(state: &Path) -> RepositoryService {
     // A parallel test's Git child can inherit the owner lock until exec closes its copy.
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match RepositoryService::open(state) {
+        match crate::service_fixture::open(state) {
             Err(error) if error.code == "state_busy" && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }

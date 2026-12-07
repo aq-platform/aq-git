@@ -23,12 +23,11 @@ fn commit_existing_work(path: &Path) -> (String, String) {
     (parent, original)
 }
 fn reopen(state: &Path) -> aq_git_core::RepositoryService {
-    use aq_git_core::RepositoryService;
     use std::time::{Duration, Instant};
     // A parallel test's Git child can inherit the owner lock until exec closes its copy.
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match RepositoryService::open(state) {
+        match crate::service_fixture::open(state) {
             Err(error) if error.code == "state_busy" && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }

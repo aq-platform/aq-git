@@ -213,7 +213,7 @@ fn persistent_reader_eviction_wakes_waiters_and_small_limits_keep_progress() {
     let readers = aq_git_core::git::objects::ObjectReaders::default();
     assert_single_slot_progress(&readers, &repository, commit.trim());
     let script = temp.path().join("mixed-git");
-    std::fs::write(&script,"#!/bin/sh\nwhile [ \"${1-}\" = -c ]; do shift 2; done\ncase \"$1\" in hold) printf 'ready\\n' >\"$2\"; IFS= read -r token <\"$3\"; printf 'done\\n';; *) exec /usr/bin/git \"$@\";; esac\n").unwrap();
+    std::fs::write(&script,crate::test_git::script("#!/bin/sh\nwhile [ \"${1-}\" = -c ]; do shift 2; done\ncase \"$1\" in hold) printf 'ready\\n' >\"$2\"; IFS= read -r token <\"$3\"; printf 'done\\n';; *) exec @GIT@ \"$@\";; esac\n")).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let runner = GitRunner::with_limits(
         script,
@@ -255,7 +255,7 @@ fn persistent_reader_eviction_wakes_waiters_and_small_limits_keep_progress() {
 }
 fn create_commit(repository: &std::path::Path) -> String {
     std::fs::create_dir(repository).unwrap();
-    let setup = GitRunner::new("/usr/bin/git".into());
+    let setup = GitRunner::new(crate::test_git::executable().into());
     assert!(
         setup
             .run(repository, &["init".into(), "--bare".into(), ".".into()])
@@ -312,7 +312,7 @@ fn assert_single_slot_progress(
     commit: &str,
 ) {
     let one = GitRunner::with_limits(
-        "/usr/bin/git".into(),
+        crate::test_git::executable().into(),
         GitLimits {
             max_children: 1,
             ..GitLimits::default()
