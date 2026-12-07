@@ -62,6 +62,31 @@ impl RepositoryManager {
             },
         )
     }
+    pub(crate) fn sync_for_retention(&self, r: &Request, b: &Binding) -> Result<Value> {
+        let id = crate::operations::opid(r)?;
+        let Some(intent) = self.root.read_json::<Value>(sync_intent_path(b, id))? else {
+            return self.sync_shared(r, b);
+        };
+        if intent["binding_generation"].as_u64() != Some(b.binding_generation) {
+            return Err(Error::new(
+                "binding_conflict",
+                "Sync intent belongs to another binding generation",
+            ));
+        }
+        if let Some(result) = intent.get("result") {
+            return Ok(result.clone());
+        }
+        // This operation already owns an exact advertisement. Resume it
+        // even if a newer request is fetching the same scope.
+        self.sync_flight(
+            r,
+            b,
+            SyncFlight {
+                key: format!("retain:{id}"),
+                minimum: 0,
+            },
+        )
+    }
     fn sync_flight(&self, r: &Request, b: &Binding, flight: SyncFlight) -> Result<Value> {
         let SyncFlight { key, minimum } = flight;
         let admitted = admitted_at();
@@ -141,7 +166,7 @@ impl RepositoryManager {
             binding: b,
             refs,
             url,
-            intent_path: format!("repositories/{}/sync/{sid}.json", b.repository_id),
+            intent_path: sync_intent_path(b, &sid),
             id: sid,
         };
         sync.run()
@@ -215,6 +240,10 @@ impl RepositoryManager {
     }
 }
 
+fn sync_intent_path(b: &Binding, id: &str) -> String {
+    format!("repositories/{}/sync/{id}.json", b.repository_id)
+}
+
 struct Sync<'a> {
     manager: &'a RepositoryManager,
     binding: &'a Binding,
@@ -237,12 +266,16 @@ impl Sync<'_> {
         let refs = &self.refs;
         let b = self.binding;
         let sid = &self.id;
-        let map = if let Some(prior) = prior {
-            serde_json::from_value(prior["refs"].clone())?
+        let (map, advertised_at_ms) = if let Some(prior) = prior {
+            (
+                serde_json::from_value(prior["refs"].clone())?,
+                prior["advertised_at_ms"].as_i64().unwrap_or(started),
+            )
         } else {
             let map = self.advertise()?;
-            self.manager.root.write_json(&self.intent_path, &json!({"format_version":1,"binding_generation":b.binding_generation,"observation_id":sid,"started_at_ms":started,"covered_refs":refs,"refs":map}))?;
-            map
+            let advertised_at_ms = chrono::Utc::now().timestamp_millis();
+            self.manager.root.write_json(&self.intent_path, &json!({"format_version":1,"binding_generation":b.binding_generation,"observation_id":sid,"started_at_ms":started,"advertised_at_ms":advertised_at_ms,"covered_refs":refs,"refs":map}))?;
+            (map, advertised_at_ms)
         };
         let mut fetch_duration_ms = 0;
         if !map.is_empty() {
@@ -250,7 +283,7 @@ impl Sync<'_> {
             fetch_duration_ms = self.fetch(&map)?;
             self.install(&map, &known, started)?;
         }
-        self.write_observation(&map, started, fetch_duration_ms)
+        self.write_observation(&map, started, advertised_at_ms, fetch_duration_ms)
     }
 
     fn advertise(&self) -> Result<RefMap> {
@@ -382,6 +415,7 @@ impl Sync<'_> {
         &self,
         map: &RefMap,
         started: i64,
+        advertised_at_ms: i64,
         fetch_duration_ms: u64,
     ) -> Result<Value> {
         let b = self.binding;
@@ -393,7 +427,7 @@ impl Sync<'_> {
             .join("objects/info");
         let commit_graph_available = info.join("commit-graph").is_file()
             || info.join("commit-graphs/commit-graph-chain").is_file();
-        let observation = json!({"format_version":1,"observation_id":sid,"binding_generation":b.binding_generation,"covered_refs":refs,"refs":map,"started_at_ms":started,"completed_at_ms":chrono::Utc::now().timestamp_millis(),"availability":"available","last_refresh_error":null,"fetch_duration_ms":fetch_duration_ms,"commit_graph_available":commit_graph_available});
+        let observation = json!({"format_version":1,"observation_id":sid,"binding_generation":b.binding_generation,"covered_refs":refs,"refs":map,"started_at_ms":started,"advertised_at_ms":advertised_at_ms,"completed_at_ms":chrono::Utc::now().timestamp_millis(),"availability":"available","last_refresh_error":null,"fetch_duration_ms":fetch_duration_ms,"commit_graph_available":commit_graph_available});
         self.manager.root.write_json(
             format!("repositories/{}/observations/{sid}.json", b.repository_id),
             &observation,
@@ -402,7 +436,7 @@ impl Sync<'_> {
             format!("repositories/{}/observation.json", b.repository_id),
             &observation,
         )?;
-        self.manager.root.write_json(&self.intent_path,&json!({"format_version":1,"binding_generation":b.binding_generation,"observation_id":sid,"started_at_ms":started,"covered_refs":refs,"refs":map,"result":observation}))?;
+        self.manager.root.write_json(&self.intent_path,&json!({"format_version":1,"binding_generation":b.binding_generation,"observation_id":sid,"started_at_ms":started,"advertised_at_ms":advertised_at_ms,"covered_refs":refs,"refs":map,"result":observation}))?;
         Ok(observation)
     }
 }
