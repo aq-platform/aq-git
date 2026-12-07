@@ -12,7 +12,7 @@ fn interrupted_binding_transition_fences_new_admission_and_recovers_cached_old_a
         (WriteFault::AfterRename, 4, 4, false),
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let mut service = RepositoryService::open(temp.path().join("state")).unwrap();
+        let mut service = crate::service_fixture::open(temp.path().join("state")).unwrap();
         let repo = uuid::Uuid::new_v4().to_string();
         let (register, update) = observed_transition(&service, &repo);
         let operation = update.operation_id.clone().unwrap();
@@ -22,7 +22,11 @@ fn interrupted_binding_transition_fences_new_admission_and_recovers_cached_old_a
         if restart {
             let root = service.root.as_ref().clone();
             drop(service);
-            service = RepositoryService::from_state_root(root).unwrap();
+            service = RepositoryService::from_state_root_with_git(
+                root,
+                crate::test_git::executable().into(),
+            )
+            .unwrap();
             assert_eq!(
                 service.root.operation(&operation).unwrap().unwrap().status,
                 OperationStatus::Complete
@@ -139,7 +143,7 @@ fn assert_next_transition(service: &RepositoryService, repo: &str) {
 #[test]
 fn binding_transition_pre_intent_failure_proves_old_authority_and_keeps_retry_id() {
     let temp = tempfile::tempdir().unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let repo = uuid::Uuid::new_v4().to_string();
     let registered = service.execute(request(
         &repo,

@@ -1,4 +1,8 @@
+#[path = "support/service.rs"]
+mod service_fixture;
 mod support;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::{RepositoryService, git::GitRunner};
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
@@ -26,7 +30,7 @@ fn credential_material_never_logged() {
     let secret = "ghp_synthetic_D0_token_do_not_log";
     fs::write(&token, secret).unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     service.root.write_json("credential_profiles.json", &json!({"token":{"kind":"https_token", "remote_url":"https://example.test/repo.git", "token_path":token}})).unwrap();
     let repo = uuid::Uuid::new_v4().to_string();
     let mut register = request(
@@ -64,7 +68,7 @@ fn invalid_profiles_refuse_without_disclosing_configuration() {
     let token = temp.path().join("token");
     fs::write(&token, "synthetic_token").unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     for (profile, remote, mode) in [
         (
             json!({"kind":"https_token","remote_url":"https://example.test/a","token_path":token}),
@@ -123,7 +127,7 @@ fn credential_file_permissions_and_symlinks_refuse() {
     fs::write(&token, "synthetic_token").unwrap();
     let link = temp.path().join("link");
     std::os::unix::fs::symlink(&token, &link).unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     for path in [&token, &link] {
         fs::set_permissions(
             &token,
@@ -150,7 +154,7 @@ fn binding_updates_revalidate_profile_scope_and_replay() {
     let token = temp.path().join("token");
     fs::write(&token, "synthetic_token").unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     service.root.write_json("credential_profiles.json", &json!({
         "first":{"kind":"https_token","remote_url":"https://example.test/first","token_path":token},
         "second":{"kind":"https_token","remote_url":"https://example.test/second","token_path":token}
@@ -265,12 +269,12 @@ fn operator_profile_file_registers_labels_and_reports_them_without_secrets() {
     })).unwrap()).unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
-        RepositoryService::open(temp.path().join("relative-check"))
+        crate::service_fixture::open(temp.path().join("relative-check"))
             .unwrap()
             .with_credential_profiles("relative.json".into())
             .is_err()
     );
-    let service = RepositoryService::open(temp.path().join("state"))
+    let service = crate::service_fixture::open(temp.path().join("state"))
         .unwrap()
         .with_credential_profiles(config.clone())
         .unwrap();

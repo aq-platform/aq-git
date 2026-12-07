@@ -15,7 +15,7 @@ pub struct Fixture {
     pub base: String,
 }
 pub fn git(path: &Path, args: &[&str]) -> String {
-    let output = Command::new("/usr/bin/git")
+    let output = Command::new(crate::test_git::executable())
         .args([
             "-c",
             "user.name=Fixture",
@@ -82,7 +82,7 @@ impl Fixture {
                 remote.to_str().unwrap(),
             ],
         );
-        let service = RepositoryService::open(temp.path().join("state")).unwrap();
+        let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
         let repository = uuid::Uuid::new_v4().to_string();
         let mut register = request(
             &repository,

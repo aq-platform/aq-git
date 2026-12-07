@@ -1,3 +1,5 @@
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::git::{GitLimits, GitRunner};
 use serde_json::{Value, json};
 use std::{
@@ -31,7 +33,7 @@ fn hidden(git: &Path, expected: Value) -> Command {
 }
 #[test]
 fn helper_preserves_raw_os_arguments_without_lossy_conversion() {
-    let git = Path::new("/usr/bin/git");
+    let git = crate::test_git::executable();
     let argument = OsString::from_vec(b"space quote' newline\nnon-utf8-\xff".to_vec());
     let reference = Command::new(git)
         .args(["rev-parse", "--sq-quote"])
@@ -117,7 +119,7 @@ fn helper_setup_identity_and_exec_failures_are_closed() {
     let invalid = Command::new(helper()).arg(MARKER).output().unwrap();
     assert_eq!(invalid.status.code(), Some(126));
     assert!(invalid.stdout.is_empty());
-    let git = Path::new("/usr/bin/git");
+    let git = crate::test_git::executable();
     let mut changed = identity(git);
     changed["bytes"] = json!(changed["bytes"].as_u64().unwrap() + 1);
     let refused = hidden(git, changed).arg("--version").output().unwrap();
@@ -151,7 +153,7 @@ fn replaced_helper_is_fenced_before_any_child_is_started() {
     let copy = temp.path().join("owned-helper");
     std::fs::copy(helper(), &copy).unwrap();
     std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into())
+    let runner = GitRunner::new(crate::test_git::executable().into())
         .with_spawn_helper(copy.clone())
         .unwrap();
     std::fs::OpenOptions::new()

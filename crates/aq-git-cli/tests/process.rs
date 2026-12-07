@@ -1,3 +1,5 @@
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -7,7 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_aq-git"))
+    bin_with_git(test_git::executable())
+}
+fn bin_with_git(git: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aq-git"));
+    command.arg("--git-executable").arg(git);
+    command
 }
 fn wait_until(mut condition: impl FnMut() -> bool) {
     let limit = Instant::now() + Duration::from_secs(10);
@@ -296,18 +303,18 @@ fn paused_git_fixture(directory: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = directory.join("paused-git");
     let work = directory.to_str().unwrap().replace('\'', "'\\''");
-    let script = format!(
+    let script = crate::test_git::script(format!(
         r#"#!/bin/sh
 work='{work}'
 /usr/bin/mkfifo "$work/input"
 exec 3<> "$work/input"
-/usr/bin/git hash-object --stdin < "$work/input" &
+@GIT@ hash-object --stdin < "$work/input" &
 echo $! > "$work/realgit.pid"
 /usr/bin/setsid /bin/sh -c 'trap "" TERM; echo $$ > "$1/helper.pid"; /bin/sleep 120 & echo $! > "$1/leaf.pid"; wait' sh "$work" &
 echo $$ > "$work/wrapper.pid"
 wait
 "#
-    );
+    ));
     std::fs::write(&wrapper, script).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     wrapper
@@ -316,11 +323,9 @@ fn paused_register(directory: &Path) -> (Child, Vec<i32>) {
     let wrapper = paused_git_fixture(directory);
     let input = directory.join("request.json");
     std::fs::write(&input,serde_json::to_vec(&json!({"protocol_version":1,"request_id":"paused","operation":"repo.register","repository_id":uuid::Uuid::new_v4().to_string(),"operation_id":uuid::Uuid::new_v4().to_string(),"expected_binding_generation":0,"params":{"identity":"fixture","mode":"worker"}})).unwrap()).unwrap();
-    let child = bin()
+    let child = bin_with_git(&wrapper)
         .arg("--state-dir")
         .arg(directory.join("state"))
-        .arg("--git-executable")
-        .arg(wrapper)
         .arg("--input")
         .arg(input)
         .args(["repo", "register"])

@@ -53,3 +53,7 @@ impl From<serde_json::Error> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+#[path = "../../test-support/mod.rs"]
+mod test_git;

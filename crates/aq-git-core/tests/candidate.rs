@@ -1,3 +1,7 @@
+#[path = "support/service.rs"]
+mod service_fixture;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::{
     RepositoryService,
     state::{RetentionRecord, RetentionRef, RetentionState},
@@ -6,7 +10,7 @@ use aq_git_protocol::{Request, Response};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, process::Command};
 fn git_output(path: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("/usr/bin/git")
+    Command::new(crate::test_git::executable())
         .current_dir(path)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -101,7 +105,7 @@ fn candidate_merge_profile_matches_git_for_renames_binary_modes_and_directory_co
     git(&remote, &["commit", "-m", "base"]);
     let base = git(&remote, &["rev-parse", "HEAD"]);
     let (cases, refs) = merge_cases(&remote, &base);
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let repo = uuid::Uuid::new_v4().to_string();
     success(service.execute(request(&repo, "repo.register", json!({"identity":"merge-profile", "mode":"central", "remote_url":remote, "allow_file_transport":true, "allowed_refs":refs}))));
     success(service.execute(request(&repo, "repo.sync", json!({}))));
@@ -307,7 +311,7 @@ fn conflicting_history(directory: &Path) -> (std::path::PathBuf, String, [String
 fn frozen_merge_conflict_replay_and_independent_retention() {
     let temp = tempfile::tempdir().unwrap();
     let (remote, base, [left, right, cleft, cright]) = conflicting_history(temp.path());
-    let mut service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let mut service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let repo = uuid::Uuid::new_v4().to_string();
     success(service.execute(request(&repo,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main","refs/heads/left","refs/heads/right","refs/heads/conflict-left","refs/heads/conflict-right"]}))));
     success(service.execute(request(&repo, "repo.sync", json!({}))));
@@ -379,7 +383,7 @@ fn assert_repaired_candidate(
         json!({"base":oid(cleft)}),
     )));
     let path = Path::new(workspace["path"].as_str().unwrap());
-    let merge = Command::new("/usr/bin/git")
+    let merge = Command::new(crate::test_git::executable())
         .current_dir(path)
         .args([
             "-c",
@@ -422,7 +426,7 @@ fn assert_cancelled_candidate(
     // input/prefix handle. Explicit release cancels this creation permanently.
     use std::os::unix::fs::PermissionsExt;
     let wrapper = directory.join("paused-merge-git");
-    std::fs::write(&wrapper,b"#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = merge-tree ]; then touch \"$0.merging\"; exec /bin/sleep 120; fi; done\nexec /usr/bin/git \"$@\"\n").unwrap();
+    std::fs::write(&wrapper,crate::test_git::script("#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = merge-tree ]; then touch \"$0.merging\"; exec /bin/sleep 120; fi; done\nexec @GIT@ \"$@\"\n")).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     service.repositories.runner = aq_git_core::git::GitRunner::new(wrapper.clone());
     // Allow the real Git preparation and retention journal writes to finish on busy hosts.
@@ -462,7 +466,7 @@ fn advertised_handlers_refuse_unknown_parameters_before_side_effects() {
     let remote = temp.path().join("remote");
     std::fs::create_dir(&remote).unwrap();
     git(&remote, &["init", "--bare"]);
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let repo = uuid::Uuid::new_v4().to_string();
     success(service.execute(request(&repo,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true}))));
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/v1/examples");

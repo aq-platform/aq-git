@@ -26,7 +26,7 @@ fn blob_fixture() -> (tempfile::TempDir, RepositoryManager, String, String) {
     git(&remote, &["commit", "-m", "files"]);
     let head = git(&remote, &["rev-parse", "HEAD"]);
     let root = Arc::new(StateRoot::open(t.path().join("state")).unwrap());
-    let m = RepositoryManager::new(root, GitRunner::new("/usr/bin/git".into()));
+    let m = RepositoryManager::new(root, GitRunner::new(crate::test_git::executable().into()));
     let id = uuid::Uuid::new_v4().to_string();
     m.handle(&request(&id,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main"]}))).unwrap();
     m.handle(&request(&id, "repo.sync", json!({}))).unwrap();

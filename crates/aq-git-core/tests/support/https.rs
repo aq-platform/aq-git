@@ -52,6 +52,7 @@ impl HttpsRemote {
                 "/tests/support/https_server.py"
             ))
             .arg(temp.path())
+            .arg(crate::test_git::executable())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -83,10 +84,10 @@ impl HttpsRemote {
         let wrapper = self.temp.path().join("git-with-fixture-ca");
         fs::write(
             &wrapper,
-            format!(
-                "#!/bin/sh\nexec /usr/bin/git -c http.sslCAInfo='{}' \"$@\"\n",
+            crate::test_git::script(format!(
+                "#!/bin/sh\nexec @GIT@ -c http.sslCAInfo='{}' \"$@\"\n",
                 self.temp.path().join("cert.pem").display()
-            ),
+            )),
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();

@@ -2,9 +2,13 @@
 mod authors;
 #[path = "workspace/retained_refs.rs"]
 mod retained_refs;
+#[path = "support/service.rs"]
+mod service_fixture;
 #[path = "workspace/snapshot.rs"]
 mod snapshot;
 mod support;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use serde_json::json;
 use std::{
     os::unix::fs::{PermissionsExt, symlink},

@@ -1,3 +1,7 @@
+#[path = "support/service.rs"]
+mod service_fixture;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::RepositoryService;
 use aq_git_protocol::Request;
 use serde_json::json;
@@ -32,7 +36,7 @@ fn registration() -> Request {
 #[test]
 fn rejects_embedded_credentials_without_journaling_them() {
     let temp = tempfile::tempdir().unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let request = registration();
     let operation = request.operation_id.clone().unwrap();
     let answer = service.execute(request);
@@ -43,7 +47,7 @@ fn rejects_embedded_credentials_without_journaling_them() {
 #[test]
 fn expired_admission_creates_no_mutation_intent() {
     let temp = tempfile::tempdir().unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let mut request = registration();
     request.params = json!({"identity":"test","mode":"worker"});
     request.deadline_ms = Some(1);
@@ -59,7 +63,7 @@ fn existing_bindings_require_matching_executable_behavior_before_admission() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("state");
-    let service = RepositoryService::open(&path).unwrap();
+    let service = crate::service_fixture::open(&path).unwrap();
     let mut register = registration();
     register.params = json!({"identity":"test","mode":"worker"});
     assert!(service.execute(register).ok);
@@ -103,7 +107,7 @@ fn executable_replacement_after_pool_creation_preserves_intent_for_same_id_resta
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let executable = temp.path().join("one-time-updated-git");
-    std::fs::write(&executable,"#!/bin/sh\n/usr/bin/git \"$@\"\nstatus=$?\nis_init=0\nfor arg do [ \"$arg\" != init ] || is_init=1; done\ncase \"$PWD\" in */repositories/*/objects.git) if [ \"$status\" = 0 ] && [ \"$is_init\" = 1 ] && [ ! -f \"${0}.updated\" ]; then printf '# installed replacement\\n' >>\"$0\"; printf done >\"${0}.updated\"; fi;; esac\nexit \"$status\"\n").unwrap();
+    std::fs::write(&executable,crate::test_git::script("#!/bin/sh\n@GIT@ \"$@\"\nstatus=$?\nis_init=0\nfor arg do [ \"$arg\" != init ] || is_init=1; done\ncase \"$PWD\" in */repositories/*/objects.git) if [ \"$status\" = 0 ] && [ \"$is_init\" = 1 ] && [ ! -f \"${0}.updated\" ]; then printf '# installed replacement\\n' >>\"$0\"; printf done >\"${0}.updated\"; fi;; esac\nexit \"$status\"\n")).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let state = aq_git_core::state::StateRoot::open(temp.path().join("state")).unwrap();
     let service = RepositoryService::from_state_root_with_git(state, executable.clone()).unwrap();
@@ -169,7 +173,11 @@ fn spawn_failure_after_local_registration_intent_remains_recoverable() {
         service.root.operation(&operation).unwrap().unwrap().status,
         aq_git_core::state::OperationStatus::Pending
     );
-    std::fs::write(&executable, "#!/bin/sh\nexec /usr/bin/git \"$@\"\n").unwrap();
+    std::fs::write(
+        &executable,
+        crate::test_git::script("#!/bin/sh\nexec @GIT@ \"$@\"\n"),
+    )
+    .unwrap();
     let state = service.root.as_ref().clone();
     drop(service);
     let restarted = RepositoryService::from_state_root_with_git(state, executable).unwrap();
@@ -188,7 +196,7 @@ fn spawn_failure_after_local_registration_intent_remains_recoverable() {
 #[test]
 fn genuine_unsupported_feature_is_terminal_and_replays_without_git() {
     let temp = tempfile::tempdir().unwrap();
-    let service = RepositoryService::open(temp.path().join("state")).unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
     let mut request = registration();
     request.params =
         json!({"identity":"unsupported-format","mode":"worker","object_format":"sha256"});

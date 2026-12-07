@@ -1,4 +1,8 @@
+#[path = "support/service.rs"]
+mod service_fixture;
 mod support;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use serde_json::json;
 use support::*;
 

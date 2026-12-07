@@ -352,7 +352,7 @@ mod tests {
         // config reset and URL matching, without introducing a network dependency.
         let invoke = |operation: &str, input: &[u8], auth: Option<&RemoteAuth>| {
             let args = ["credential".into(), operation.into()];
-            let mut command = Command::new("/usr/bin/git");
+            let mut command = Command::new(crate::test_git::executable());
             super::super::environment::configure(&mut command);
             if let Some(auth) = auth {
                 auth.configure(&mut command);

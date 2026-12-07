@@ -24,6 +24,8 @@ cargo test -p aq-git-core --test artifact
 cargo test -p aq-git-core --test repository
 ```
 
+Real-Git test fixtures resolve `AQ_GIT_TEST_GIT` first, then `git` on `PATH`, then the system Git fallback. Set `AQ_GIT_TEST_GIT` to select a test executable; generated wrappers and test runtimes use the resolved absolute path. If none is executable, fixture setup fails with the lookup order. This does not change the runtime’s administrator-selected `--git-executable` default.
+
 Use real Git for repository correctness. Keep deterministic author/committer identities and timestamps, scrub user Git configuration, and isolate mutable fixture state. Fake executables are useful for deterministic subprocess timeout, output/sink limits, and disk-budget tests. They do not establish Git merge, bundle, reference, or ancestry semantics. Process-crash tests must kill the engine separately from its guard and exercise surviving descendants; killing an entire test process group does not demonstrate the crash fence.
 
 `StateRoot` owns an advisory root lock through shared lifetime ownership. Metadata reads, directory creation, temporary writes, and atomic replacement use directory-relative operations with no-follow traversal. A durable write flushes the file, renames in the same directory, and flushes that directory. Newly created directories also flush their parents. Records and temporary files are private. Unsupported state/record versions refuse interpretation. JSON records are bounded to 64 MiB.

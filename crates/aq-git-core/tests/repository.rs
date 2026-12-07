@@ -1,9 +1,13 @@
+#[path = "support/service.rs"]
+mod service_fixture;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::{git::GitRunner, repository::RepositoryManager, state::StateRoot};
 use aq_git_protocol::Request;
 use serde_json::{Value, json};
 use std::{path::Path, process::Command, sync::Arc};
 fn git(path: &Path, args: &[&str]) -> String {
-    let o = Command::new("/usr/bin/git")
+    let o = Command::new(crate::test_git::executable())
         .current_dir(path)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -47,7 +51,7 @@ fn registration_replay_and_binding_validation() {
     let t = tempfile::tempdir().unwrap();
     let m = RepositoryManager::new(
         Arc::new(StateRoot::open(t.path()).unwrap()),
-        GitRunner::new("/usr/bin/git".into()),
+        GitRunner::new(crate::test_git::executable().into()),
     );
     let id = uuid::Uuid::new_v4().to_string();
     let r = request(
@@ -66,7 +70,10 @@ fn registration_replay_and_binding_validation() {
 fn drained_binding_changes_archive_and_refuse_live_work() {
     let t = tempfile::tempdir().unwrap();
     let root = Arc::new(StateRoot::open(t.path()).unwrap());
-    let m = RepositoryManager::new(root.clone(), GitRunner::new("/usr/bin/git".into()));
+    let m = RepositoryManager::new(
+        root.clone(),
+        GitRunner::new(crate::test_git::executable().into()),
+    );
     let id = uuid::Uuid::new_v4().to_string();
     m.handle(&request(
         &id,
@@ -128,7 +135,7 @@ fn tree_preserves_non_utf8_names_and_sync_cleans_staging() {
     git(&remote, &["commit", "-m", "bytes"]);
     let head = git(&remote, &["rev-parse", "HEAD"]);
     let root = Arc::new(StateRoot::open(t.path().join("state")).unwrap());
-    let m = RepositoryManager::new(root, GitRunner::new("/usr/bin/git".into()));
+    let m = RepositoryManager::new(root, GitRunner::new(crate::test_git::executable().into()));
     let id = uuid::Uuid::new_v4().to_string();
     m.handle(&request(&id,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main"]}))).unwrap();
     let sync = request(
@@ -165,7 +172,7 @@ fn equivalent_syncs_share_one_scoped_fetch() {
     let marker = t.path().join("entered");
     let release = t.path().join("release");
     let wrapper = t.path().join("git-wrapper");
-    std::fs::write(&wrapper,format!("#!/bin/sh\nstall=0\nfor arg do\nif [ \"$arg\" = '{}' ]; then stall=1; fi\ndone\nif [ \"$stall\" = 1 ]; then\n: > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.01; done\nfi\nexec /usr/bin/git \"$@\"\n",remote.display(),marker.display(),release.display())).unwrap();
+    std::fs::write(&wrapper,crate::test_git::script(format!("#!/bin/sh\nstall=0\nfor arg do\nif [ \"$arg\" = '{}' ]; then stall=1; fi\ndone\nif [ \"$stall\" = 1 ]; then\n: > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.01; done\nfi\nexec @GIT@ \"$@\"\n",remote.display(),marker.display(),release.display()))).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let runner = GitRunner::new(wrapper);
     let root = Arc::new(StateRoot::open(t.path().join("state")).unwrap());
@@ -209,7 +216,7 @@ fn equivalent_syncs_share_one_scoped_fetch() {
 #[test]
 fn unavailable_profiles_and_embedded_credentials_are_rejected_without_git() {
     let t = tempfile::tempdir().unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     let manager =
         RepositoryManager::new(Arc::new(StateRoot::open(t.path()).unwrap()), runner.clone());
     for (extra, code) in [
@@ -250,7 +257,7 @@ fn delayed_admitted_sync_reuses_completion_and_minimum_can_require_refresh() {
     std::fs::write(remote.join("a"), "data").unwrap();
     git(&remote, &["add", "."]);
     git(&remote, &["commit", "-m", "one"]);
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     let manager = RepositoryManager::new(
         Arc::new(StateRoot::open(t.path().join("state")).unwrap()),
         runner.clone(),
@@ -286,7 +293,7 @@ fn delayed_admitted_sync_reuses_completion_and_minimum_can_require_refresh() {
 #[test]
 fn registration_does_not_contact_configured_remote_and_replay_launches_nothing() {
     let t = tempfile::tempdir().unwrap();
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     let manager = RepositoryManager::new(
         Arc::new(StateRoot::open(t.path().join("state")).unwrap()),
         runner.clone(),
@@ -307,7 +314,7 @@ fn failed_repository_reads_do_not_accumulate_gates_and_active_gate_stays_shared(
     let t = tempfile::tempdir().unwrap();
     let manager = RepositoryManager::new(
         Arc::new(StateRoot::open(t.path()).unwrap()),
-        GitRunner::new("/usr/bin/git".into()),
+        GitRunner::new(crate::test_git::executable().into()),
     );
     for _ in 0..256 {
         let missing = uuid::Uuid::new_v4().to_string();

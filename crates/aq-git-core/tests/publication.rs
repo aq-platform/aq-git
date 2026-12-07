@@ -1,7 +1,11 @@
 #[path = "support/https.rs"]
 mod https;
+#[path = "support/service.rs"]
+mod service_fixture;
 #[path = "support/ssh.rs"]
 mod ssh;
+#[path = "../../test-support/mod.rs"]
+mod test_git;
 use aq_git_core::{
     RepositoryService,
     git::GitRunner,
@@ -11,7 +15,7 @@ use aq_git_protocol::{Request, Response};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt, path::Path, process::Command};
 fn git(path: &Path, args: &[&str]) -> String {
-    let o = Command::new("/usr/bin/git")
+    let o = Command::new(crate::test_git::executable())
         .current_dir(path)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -116,7 +120,7 @@ impl Fixture {
             &work,
             &["push", remote.to_str().unwrap(), "main", "source", "other"],
         );
-        let mut service = RepositoryService::open(temp.path().join("state")).unwrap();
+        let mut service = crate::service_fixture::open(temp.path().join("state")).unwrap();
         let repo = uuid::Uuid::new_v4().to_string();
         let mut binding = json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main","refs/heads/source","refs/heads/other"],"allowed_targets":["refs/heads/main", "refs/heads/new"],"allowed_target_prefixes":["refs/heads/aq/"]});
         if let Some(ssh) = ssh {
@@ -169,7 +173,7 @@ impl Fixture {
     }
     fn suppress_push_output(&mut self) {
         let wrapper = self.temp.path().join("git-wrapper");
-        std::fs::write(&wrapper,b"#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then /usr/bin/git \"$@\" >/dev/null 2>/dev/null; exit $?; fi\ndone\nexec /usr/bin/git \"$@\"\n").unwrap();
+        std::fs::write(&wrapper,crate::test_git::script("#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then @GIT@ \"$@\" >/dev/null 2>/dev/null; exit $?; fi\ndone\nexec @GIT@ \"$@\"\n")).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
         self.service.repositories.runner = GitRunner::new(wrapper);
     }
@@ -208,14 +212,14 @@ fn remote_races_after_preflight_preserve_lease_and_up_to_date_causality() {
         } else {
             f.other.clone()
         };
-        let script = format!(
+        let script = crate::test_git::script(format!(
             r#"#!/bin/sh
 for arg in "$@"; do
-    if [ "$arg" = push ]; then /usr/bin/git --git-dir '{remote}' update-ref refs/heads/main {moved}; fi
+    if [ "$arg" = push ]; then @GIT@ --git-dir '{remote}' update-ref refs/heads/main {moved}; fi
 done
-exec /usr/bin/git "$@"
+exec @GIT@ "$@"
 "#
-        );
+        ));
         std::fs::write(&wrapper, script).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
         f.service.repositories.runner = GitRunner::new(wrapper);
@@ -335,7 +339,7 @@ fn ssh_push_auth_failure_keeps_dispatched_operation_fenced() {
     let ssh = ssh::SshRemote::new();
     let mut f = Fixture::with_ssh(Some(&ssh));
     let wrapper = f.temp.path().join("git-revoke-key");
-    std::fs::write(&wrapper, format!("#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then cp '{}' '{}'; fi\ndone\nexec /usr/bin/git \"$@\"\n", ssh.temp.path().join("wrong.pub").display(), ssh.temp.path().join("authorized_keys").display())).unwrap();
+    std::fs::write(&wrapper, crate::test_git::script(format!("#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then cp '{}' '{}'; fi\ndone\nexec @GIT@ \"$@\"\n", ssh.temp.path().join("wrong.pub").display(), ssh.temp.path().join("authorized_keys").display()))).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     f.service.repositories.runner = GitRunner::new(wrapper);
     let publish = f.publish();
@@ -372,7 +376,7 @@ fn ssh_push_auth_failure_keeps_dispatched_operation_fenced() {
 fn new_branch_racing_creator_is_never_overwritten() {
     let mut f = Fixture::new();
     let wrapper = f.temp.path().join("git-racing-creator");
-    std::fs::write(&wrapper,format!("#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then /usr/bin/git --git-dir='{}' update-ref refs/heads/new '{}'; fi\ndone\nexec /usr/bin/git \"$@\"\n",f.remote.display(), f.other)).unwrap();
+    std::fs::write(&wrapper,crate::test_git::script(format!("#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then @GIT@ --git-dir='{}' update-ref refs/heads/new '{}'; fi\ndone\nexec @GIT@ \"$@\"\n",f.remote.display(), f.other))).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     f.service.repositories.runner = GitRunner::new(wrapper);
     let mut create = f.publish();

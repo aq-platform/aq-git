@@ -13,7 +13,7 @@ fn exact_reads_observations_and_warm_batches() {
     git(&remote, &["commit", "-am", "two"]);
     let second = git(&remote, &["rev-parse", "HEAD"]);
     let root = Arc::new(StateRoot::open(t.path().join("state")).unwrap());
-    let runner = GitRunner::new("/usr/bin/git".into());
+    let runner = GitRunner::new(crate::test_git::executable().into());
     let m = RepositoryManager::new(root, runner.clone());
     let id = uuid::Uuid::new_v4().to_string();
     m.handle(&request(&id,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main","refs/heads/missing"]}))).unwrap();
