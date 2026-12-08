@@ -135,6 +135,7 @@ pub(super) struct PipePump<'a> {
     pub(super) stderr_bytes: Vec<u8>,
     pub(super) counts: OutputCounts,
     sink: Option<Sink>,
+    stdout_limit: Option<usize>,
 }
 fn nonblocking(fd: i32) -> Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -149,6 +150,7 @@ impl<'a> PipePump<'a> {
         input: &'a [u8],
         sink: Option<(std::fs::File, usize)>,
         limit: usize,
+        stdout_limit: Option<usize>,
     ) -> Result<Self> {
         let child = owner.child.as_mut().unwrap();
         let stdin = child.stdin.take();
@@ -182,6 +184,7 @@ impl<'a> PipePump<'a> {
                 limit,
                 written: 0,
             }),
+            stdout_limit,
         })
     }
     pub(super) fn sync_sink(&mut self) -> Result<()> {
@@ -243,10 +246,11 @@ impl<'a> PipePump<'a> {
             &mut self.stdout,
             &mut self.stdout_bytes,
             self.sink.as_mut(),
+            self.stdout_limit,
         )?;
-        let err = self
-            .counts
-            .read_available(&mut self.stderr, &mut self.stderr_bytes, None)?;
+        let err =
+            self.counts
+                .read_available(&mut self.stderr, &mut self.stderr_bytes, None, None)?;
         Ok(out || err)
     }
     fn write_input(&mut self) -> Result<bool> {
@@ -345,6 +349,7 @@ impl OutputCounts {
         pipe: &mut Option<R>,
         output: &mut Vec<u8>,
         mut sink: Option<&mut Sink>,
+        limit: Option<usize>,
     ) -> Result<bool> {
         let mut progressed = false;
         let mut consumed = 0;
@@ -359,7 +364,7 @@ impl OutputCounts {
                 Ok(n) => {
                     progressed = true;
                     consumed += n;
-                    self.append(&buffer[..n], output, sink.as_deref_mut())?;
+                    self.append(&buffer[..n], output, sink.as_deref_mut(), limit)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -373,13 +378,17 @@ impl OutputCounts {
         buffer: &[u8],
         output: &mut Vec<u8>,
         mut sink: Option<&mut Sink>,
+        limit: Option<usize>,
     ) -> Result<()> {
         let n = buffer.len();
         self.bytes = self.bytes.saturating_add(n as u64);
         let available = if let Some(sink) = sink.as_ref() {
             sink.limit.saturating_sub(sink.written)
         } else {
-            self.limit.saturating_sub(self.buffered)
+            let remaining = self.limit.saturating_sub(self.buffered);
+            limit.map_or(remaining, |limit| {
+                remaining.min(limit.saturating_sub(output.len()))
+            })
         };
         let keep = n.min(available);
         if let Some(sink) = sink.as_mut() {

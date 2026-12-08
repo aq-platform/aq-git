@@ -454,6 +454,65 @@
         "target"
       ]
     },
+    "diff_patch_paths": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/oid"
+        },
+        "target": {
+          "$ref": "#/$defs/oid"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "encoding": {
+                    "const": "hex"
+                  },
+                  "value": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 8192
+                  }
+                },
+                "required": [
+                  "encoding",
+                  "value"
+                ]
+              }
+            ]
+          },
+          "maxItems": 2048
+        },
+        "selection_sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4194304
+        }
+      },
+      "required": [
+        "base",
+        "target",
+        "paths",
+        "selection_sha256"
+      ]
+    },
     "blob": {
       "type": "object",
       "additionalProperties": false,

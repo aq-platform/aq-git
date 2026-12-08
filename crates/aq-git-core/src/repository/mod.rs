@@ -1,5 +1,5 @@
 use crate::{Error, Result, git::GitRunner, state::StateRoot};
-use aq_git_protocol::Request;
+use aq_git_protocol::{DIFF_PATCH_PATHS, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -309,6 +309,12 @@ impl RepositoryManager {
         Ok(binding)
     }
     pub fn checked_binding(&self, r: &Request) -> Result<Binding> {
+        if r.operation == DIFF_PATCH_PATHS && r.expected_binding_generation.unwrap_or(0) == 0 {
+            return Err(Error::new(
+                "invalid_request",
+                "diff.patch.paths requires a positive expected_binding_generation",
+            ));
+        }
         let b = self.binding(
             r.repository_id
                 .as_deref()
@@ -352,8 +358,8 @@ impl RepositoryManager {
             "repo.binding" | "repo.inspect" | "repo.show" => Ok(serde_json::to_value(b)?),
             "repo.sync" => self.sync_shared(r, &b),
             "repo.observation" => self.observation(r, &b),
-            "inspect" | "tree" | "diff" | "diff.patch" | "blob" | "contains" | "batch"
-            | "query.batch" => self.query(r, &b),
+            "inspect" | "tree" | "diff" | "diff.patch" | DIFF_PATCH_PATHS | "blob" | "contains"
+            | "batch" | "query.batch" => self.query(r, &b),
             _ => Err(Error::new(
                 "unsupported_feature",
                 "Repository operation is not enabled",
@@ -365,7 +371,9 @@ mod binding;
 mod queries;
 mod registration;
 mod sync;
-pub use queries::{BLOB_MAX_BYTES, DIFF_PATCH_MAX_BYTES};
+pub use queries::{
+    BLOB_MAX_BYTES, DIFF_PATCH_MAX_BYTES, DIFF_PATCH_MAX_PATHS, DIFF_PATCH_PATH_BYTES,
+};
 pub use registration::validate_sensitive_input;
 
 pub const OPERATIONS: &[&str] = &[
@@ -378,6 +386,7 @@ pub const OPERATIONS: &[&str] = &[
     "tree",
     "diff",
     "diff.patch",
+    DIFF_PATCH_PATHS,
     "blob",
     "contains",
     "query.batch",
@@ -419,6 +428,7 @@ fn validate_parameters(r: &Request) -> Result<()> {
         "tree" => &["oid", "limit", "recursive", "entry"],
         "diff" => &["base", "target", "limit"],
         "diff.patch" => &["base", "target", "max_bytes"],
+        DIFF_PATCH_PATHS => &["base", "target", "paths", "selection_sha256", "max_bytes"],
         "blob" => &["commit", "path", "max_bytes"],
         "contains" => &["ancestor", "descendant"],
         "batch" | "query.batch" => &["items"],

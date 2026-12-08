@@ -12,6 +12,8 @@ pub const WORKSPACE_SNAPSHOT: &str = "workspace.snapshot";
 /// Central-mode mutation: sync one allowed ref from the remote and retain its
 /// head commit. Params `{ref}`; result `{ref, head, retention_handle, synced_at_ms}`.
 pub const REPO_RETAIN_REF: &str = "repo.retain_ref";
+/// Exact patch scoped to a caller-verified set of literal repository paths.
+pub const DIFF_PATCH_PATHS: &str = "diff.patch.paths";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -307,6 +309,13 @@ impl Request {
         if self.operation == "repo.register" && self.expected_binding_generation != Some(0) {
             return Err(invalid(
                 "Registration requires expected_binding_generation zero",
+            ));
+        }
+        if self.operation == DIFF_PATCH_PATHS
+            && (self.repository_id.is_none() || self.expected_binding_generation.unwrap_or(0) == 0)
+        {
+            return Err(invalid(
+                "diff.patch.paths requires repository_id and a positive expected_binding_generation",
             ));
         }
         Ok(())

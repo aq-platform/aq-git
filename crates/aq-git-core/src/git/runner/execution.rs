@@ -4,6 +4,7 @@ pub(super) struct RunOptions<'a> {
     pub(super) input: &'a [u8],
     pub(super) extra_env: &'a [(String, String)],
     pub(super) timeout: Duration,
+    pub(super) stdout_limit: Option<usize>,
     pub(super) sink: Option<(std::fs::File, usize)>,
     pub(super) disk_budget: Option<(&'a Path, u64)>,
     pub(super) remote_auth: Option<&'a super::super::credentials::RemoteAuth>,
@@ -12,6 +13,7 @@ impl RunOptions<'_> {
     pub(super) fn new(timeout: Duration) -> Self {
         Self {
             timeout,
+            stdout_limit: None,
             input: &[],
             extra_env: &[],
             sink: None,
@@ -76,7 +78,7 @@ impl GitRunner {
     pub(super) fn run_internal(
         &self,
         cwd: &Path,
-        args: &[String],
+        args: &[impl AsRef<std::ffi::OsStr>],
         options: RunOptions<'_>,
     ) -> Result<GitOutput> {
         let budget = ExecutionBudget::new(
@@ -109,7 +111,11 @@ impl GitRunner {
         let (owner, nonce) = self.spawn_child(cwd, args, (&options, deadline))?;
         self.collect_output(owner, nonce, (options, budget))
     }
-    fn validate_input(&self, options: &RunOptions<'_>, args: &[String]) -> Result<()> {
+    fn validate_input(
+        &self,
+        options: &RunOptions<'_>,
+        args: &[impl AsRef<std::ffi::OsStr>],
+    ) -> Result<()> {
         if options.input.len() > self.limits.max_output_bytes {
             return Err(Error::new("limit_exceeded", "Git stdin exceeds byte limit"));
         }
@@ -119,7 +125,10 @@ impl GitRunner {
         if !self.git.is_absolute() {
             return Err(Error::new("invalid_git", "Git executable must be absolute"));
         }
-        if args.iter().any(|argument| argument.contains('\0')) {
+        if args
+            .iter()
+            .any(|argument| argument.as_ref().as_encoded_bytes().contains(&0))
+        {
             return Err(Error::new("invalid_argument", "NUL in Git argument"));
         }
         Ok(())
@@ -127,7 +136,7 @@ impl GitRunner {
     fn spawn_child(
         &self,
         cwd: &Path,
-        args: &[String],
+        args: &[impl AsRef<std::ffi::OsStr>],
         (options, deadline): (&RunOptions<'_>, Instant),
     ) -> Result<(OwnedChild, Option<[u8; 16]>)> {
         let prepared = self.command(args, options.disk_budget.map(|(_, limit)| limit))?;
@@ -170,6 +179,7 @@ impl GitRunner {
             options.input,
             options.sink,
             self.limits.max_output_bytes,
+            options.stdout_limit,
         )?;
         let mut notification = ChildNotification::new(owner.pid, self.use_pidfd)?;
         match &notification {

@@ -1,0 +1,25 @@
+{
+  "protocol_version": 1,
+  "request_id": "diff.patch.paths-example",
+  "ok": true,
+  "result": {
+    "format": "git_diff_binary_full_index_v1",
+    "base": {
+      "algorithm": "sha1",
+      "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "target": {
+      "algorithm": "sha1",
+      "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "size": 169,
+    "sha256": "09e8aa0c64a80fc5a0e33cf2310590e022a9e2a4efde0f7339ae9248d5928403",
+    "patch": {
+      "encoding": "base64",
+      "value": "ZGlmZiAtLWdpdCBhL2hlbGxvIGIvaGVsbG8KaW5kZXggYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYS4uYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiAxMDA2NDQKLS0tIGEvaGVsbG8KKysrIGIvaGVsbG8KQEAgLTEgKzEgQEAKLW9uZQordHdvCg=="
+    },
+    "repository_id": "11111111-1111-4111-8111-111111111111",
+    "binding_generation": 1,
+    "selection_sha256": "e5fb7b306dec3851c18ddba8607016e0a6e1095b59e825432c63ace0c528ce8f"
+  }
+}
