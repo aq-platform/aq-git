@@ -1,7 +1,9 @@
 mod batch;
 mod objects;
+mod patches;
 use super::*;
 pub use objects::BLOB_MAX_BYTES;
+pub use patches::{DIFF_PATCH_MAX_BYTES, DIFF_PATCH_MAX_PATHS, DIFF_PATCH_PATH_BYTES};
 fn make_cache_room(cache: &mut Cache, size: usize) {
     while cache.bytes + size > 16 * 1024 * 1024 || cache.entries.len() >= 4096 {
         let Some((_, k)) = cache.order.pop_first() else {
@@ -41,6 +43,9 @@ fn validate_query_options(r: &Request) -> Result<()> {
         "tree" => &["oid", "limit", "recursive", "entry"],
         "diff" => &["base", "target", "limit"],
         "diff.patch" => &["base", "target", "max_bytes"],
+        aq_git_protocol::DIFF_PATCH_PATHS => {
+            &["base", "target", "paths", "selection_sha256", "max_bytes"]
+        }
         "blob" => &["commit", "path", "max_bytes"],
         "contains" => &["ancestor", "descendant"],
         "batch" | "query.batch" => &["items"],
@@ -102,7 +107,10 @@ impl RepositoryManager {
         if matches!(r.operation.as_str(), "batch" | "query.batch") {
             return self.batch_query(r, b);
         }
-        if r.operation == "diff.patch" {
+        if matches!(
+            r.operation.as_str(),
+            "diff.patch" | aq_git_protocol::DIFF_PATCH_PATHS
+        ) {
             // Patch bytes can far exceed the 64 KiB cached-answer bound; recompute each time.
             return self.diff_patch(r, b);
         }
@@ -183,79 +191,7 @@ impl RepositoryManager {
                 .insert(key, (Arc::new(value), stamp, serialized_len));
         }
     }
-    /// Exact `git diff --binary --full-index --no-ext-diff --no-textconv <base> <target> --`
-    /// bytes, base64-encoded with a SHA-256 over the raw bytes. Never cached and never truncated.
-    fn diff_patch(&self, r: &Request, b: &Binding) -> Result<Value> {
-        let p = &r.params;
-        let id = &b.repository_id;
-        if !self.pool_path(id).is_dir() {
-            return Err(Error::new(
-                "object_unavailable",
-                "Repository pool is absent; import retained objects",
-            ));
-        }
-        let base = oid(p, "base")?;
-        let target = oid(p, "target")?;
-        let max_bytes = p
-            .get("max_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(DIFF_PATCH_MAX_BYTES as u64);
-        if max_bytes == 0 || max_bytes > DIFF_PATCH_MAX_BYTES as u64 {
-            return Err(Error::new(
-                "limit_exceeded",
-                format!("Patch max_bytes must be 1..{DIFF_PATCH_MAX_BYTES}"),
-            )
-            .details(json!({"max_bytes":DIFF_PATCH_MAX_BYTES})));
-        }
-        self.require_commit(b, &base)?;
-        self.require_commit(b, &target)?;
-        let too_large = || {
-            Error::new(
-                "limit_exceeded",
-                "Patch exceeds the byte limit; no partial patch is returned",
-            )
-            .details(json!({"max_bytes":max_bytes}))
-        };
-        let out = match self.runner.run(
-            &self.pool_path(id),
-            &[
-                "diff".into(),
-                "--binary".into(),
-                "--full-index".into(),
-                "--no-ext-diff".into(),
-                "--no-textconv".into(),
-                base.clone(),
-                target.clone(),
-                "--".into(),
-            ],
-        ) {
-            Ok(out) => out,
-            Err(e) if e.code == "output_limit" => return Err(too_large()),
-            Err(e) => return Err(e),
-        };
-        if !out.status.success() {
-            return Err(Error::new("git_failed", "Git command failed")
-                .details(json!({"exit_code":out.status.code()})));
-        }
-        let patch = out.stdout;
-        if patch.len() as u64 > max_bytes {
-            return Err(too_large());
-        }
-        use sha2::{Digest, Sha256};
-        Ok(json!({
-            "format":"git_diff_binary_full_index_v1",
-            "base":typed(&base),
-            "target":typed(&target),
-            "size":patch.len(),
-            "sha256":hex::encode(Sha256::digest(&patch)),
-            "patch":{"encoding":"base64","value":base64(&patch)},
-        }))
-    }
 }
-
-/// Largest raw patch a `diff.patch` answer may carry. Its base64 form (about 5.6 MB) stays inside
-/// the 8 MiB response frame.
-pub const DIFF_PATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

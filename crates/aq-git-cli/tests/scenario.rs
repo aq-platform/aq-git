@@ -181,6 +181,42 @@ fn coordinator_worker_receipt_survives_worker_loss_and_publishes() {
     worker.stop();
     std::fs::remove_dir_all(&worker.root).unwrap();
     assert!(!worker.root.exists());
+    let capabilities = exchange(
+        &central.socket,
+        &json!({"protocol_version":1,"request_id":"discover-patch","operation":"capabilities"}),
+    );
+    assert!(
+        capabilities["result"]["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("diff.patch.paths"))
+    );
+    assert_eq!(
+        capabilities["result"]["limits"]["diff_patch_bytes"],
+        4194304
+    );
+    // SHA-256 of the single NUL-terminated path "hello".
+    let selection = "f3aefe62965a91903610f0e23cc8a69d5b87cea6d28e75489b0d2ca02ed7993c";
+    let scoped = exchange(
+        &central.socket,
+        &json!({"protocol_version":1,"request_id":"review-patch","operation":"diff.patch.paths",
+            "repository_id":repo,"expected_binding_generation":1,
+            "params":{"base":oid(&base),"target":source_oid,"paths":["hello"],"selection_sha256":selection}}),
+    );
+    assert_eq!(scoped["ok"], true, "{scoped}");
+    assert!(scoped.get("operation_id").is_none());
+    let full = central.call(
+        &repo,
+        "diff.patch",
+        json!({"base":oid(&base),"target":source_oid}),
+    );
+    let mut expected = full;
+    expected["repository_id"] = json!(repo);
+    expected["binding_generation"] = json!(1);
+    expected["selection_sha256"] = json!(selection);
+    assert_eq!(scoped["result"], expected);
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
+
     let candidate=central.call(&repo,"candidate.create",json!({"base":oid(&base),"sources":[{"oid":source_oid,"retention_handle":receipt["retention_handle"]}],"commit":{"name":"Coordinator","email":"coordinator@example.test","message":"approved attempt-1"}}));
     assert_eq!(candidate["state"], "ready");
     let published=central.call(&repo,"publish",json!({"candidate_id":candidate["candidate_id"],"target":"refs/heads/main","expected_old":oid(&base)}));

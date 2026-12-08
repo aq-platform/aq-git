@@ -446,6 +446,38 @@
       "if": {
         "properties": {
           "operation": {
+            "const": "diff.patch.paths"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/diff_patch_paths"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "expected_binding_generation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        },
+        "required": [
+          "params",
+          "repository_id",
+          "expected_binding_generation"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
             "const": "blob"
           }
         },

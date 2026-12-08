@@ -328,10 +328,46 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     }
     assert_eq!(
         operations.len(),
-        35,
+        36,
         "update fixture catalogue when operation list changes"
     );
     assert_error_examples(&root, &catalog);
+}
+
+#[test]
+fn selected_patch_is_an_additive_read_with_required_selection_and_binding() {
+    let (root, catalog) = catalog();
+    let schema = &catalog.0["request.schema.json"];
+    let load = |name| -> Value {
+        serde_json::from_slice(&std::fs::read(root.join("examples").join(name)).unwrap()).unwrap()
+    };
+    let mut legacy = load("diff-patch.request.json");
+    let mut selected = load("diff-patch-paths.request.json");
+    for request in [&legacy, &selected] {
+        let decoded = decode_request(&serde_json::to_vec(request).unwrap()).unwrap();
+        assert!(!decoded.is_mutation());
+        assert!(decoded.operation_id.is_none());
+        assert!(catalog.check(schema, request, "request.schema.json"));
+    }
+    for field in ["repository_id", "expected_binding_generation"] {
+        let mut incomplete = selected.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(decode_request(&serde_json::to_vec(&incomplete).unwrap()).is_err());
+        assert!(!catalog.check(schema, &incomplete, "request.schema.json"));
+    }
+    selected["expected_binding_generation"] = Value::from(0);
+    assert!(decode_request(&serde_json::to_vec(&selected).unwrap()).is_err());
+    assert!(!catalog.check(schema, &selected, "request.schema.json"));
+    selected["expected_binding_generation"] = Value::from(1);
+    for field in ["paths", "selection_sha256"] {
+        let mut incomplete = selected.clone();
+        incomplete["params"].as_object_mut().unwrap().remove(field);
+        assert!(!catalog.check(schema, &incomplete, "request.schema.json"));
+    }
+    selected["params"]["paths"] = serde_json::json!([]);
+    assert!(catalog.check(schema, &selected, "request.schema.json"));
+    legacy["params"]["paths"] = serde_json::json!([]);
+    assert!(!catalog.check(schema, &legacy, "request.schema.json"));
 }
 
 #[test]

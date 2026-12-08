@@ -5,6 +5,8 @@ Maintain these declarations alongside typed Rust handlers. The contract test
 checks every fixture and all allowed/required parameter names against this file's
 output. Additional semantic restrictions remain in the Rust handlers.
 """
+import base64
+import hashlib
 import json
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent / 'v1'
@@ -32,9 +34,14 @@ add('repo.sync',obj({'refs':arr(STRING)}))
 add('repo.retain_ref',obj({'ref':{'type':'string','pattern':'^refs/heads/'}},['ref']))
 add('repo.observation',obj({'refs':arr(STRING),'max_age_ms':{'type':'integer'}}))
 add('inspect',obj({'oid':ref('oid')},['oid']))
-add('tree',obj({'oid':ref('oid'),'limit':uint(),'recursive':BOOL},['oid']))
+tree_entry=obj({'encoding':{'enum':['utf8','hex']},'value':{'type':'string','minLength':1,'maxLength':8192}},['encoding','value'])
+tree=obj({'oid':ref('oid'),'limit':uint(),'recursive':BOOL,'entry':tree_entry},['oid'])
+tree['allOf']=[{'if':{'required':['entry']},'then':{'required':['limit'],'properties':{'limit':{'const':1}},'not':{'required':['recursive']}}}]
+add('tree',tree)
 add('diff',obj({'base':ref('oid'),'target':ref('oid'),'limit':uint()},['base','target']))
 add('diff.patch',obj({'base':ref('oid'),'target':ref('oid'),'max_bytes':uint(1)},['base','target']))
+patch_path={'oneOf':[{'type':'string','minLength':1,'maxLength':4096},obj({'encoding':{'const':'hex'},'value':{'type':'string','minLength':2,'maxLength':8192}},['encoding','value'])]}
+add('diff.patch.paths',obj({'base':ref('oid'),'target':ref('oid'),'paths':arr(patch_path,maxItems=2048),'selection_sha256':{'type':'string','minLength':64,'maxLength':64},'max_bytes':{'type':'integer','minimum':1,'maximum':4194304}},['base','target','paths','selection_sha256']))
 add('blob',obj({'commit':ref('oid'),'path':TEXT,'max_bytes':{'type':'integer','minimum':1,'maximum':1048576}},['commit','path','max_bytes']))
 add('contains',obj({'ancestor':ref('oid'),'descendant':ref('oid')},['ancestor','descendant']))
 item={'oneOf':[obj({'operation':{'const':op},'params':ref(ops[op])},['operation','params']) for op in ['inspect','tree','diff','contains']]}
@@ -72,6 +79,9 @@ def write_request_schema():
     for op,key in ops.items():
         then={'properties':{'params':{'$ref':f'operations.schema.json#/$defs/{key}'}}}
         if defs[key].get('required') or 'oneOf' in defs[key]:then['required']=['params']
+        if op == 'diff.patch.paths':
+            then['required'] += ['repository_id','expected_binding_generation']
+            then['properties'].update(repository_id={'type':'string'},expected_binding_generation=uint(1))
         request['allOf'].append({'if':{'properties':{'operation':{'const':op}},'required':['operation']},'then':then})
     (ROOT/'request.schema.json').write_text(json.dumps(request,indent=2)+'\n')
 
@@ -82,6 +92,9 @@ oid={'algorithm':'sha1','hex':'a'*40};other={'algorithm':'sha1','hex':'b'*40};co
 params={op:{} for op in ops}
 params.update({'repo.register':{'binding':{'identity':'fixture','mode':'worker','binding_generation':1}},'repo.binding-update':{'binding':dict(identity='fixture',mode='worker',repository_id=uid,binding_generation=2,object_format='sha1'),'reason':'adopt caller generation'},'ref.delete':{'ref':'refs/heads/aq/'+handle,'expected_old':oid,'remote':True},'repo.retain_ref':{'ref':'refs/heads/main'},'inspect':{'oid':oid},'tree':{'oid':oid,'limit':100},'diff':{'base':oid,'target':other,'limit':100},'diff.patch':{'base':oid,'target':other,'max_bytes':4194304},'blob':{'commit':oid,'path':'.aq/research/output.json','max_bytes':1048576},'contains':{'ancestor':oid,'descendant':other},'query.batch':{'items':[{'operation':'contains','params':{'ancestor':oid,'descendant':other}}]},'workspace.create':{'base':oid},'workspace.inspect':{'workspace_id':handle},'workspace.checkpoint':{'workspace_id':handle,'expected_generation':1,'expected_head':oid,'quiescent':True,'mode':'all','commit':commit},'workspace.retire':{'workspace_id':handle,'expected_generation':2,'expected_head':oid,'quiescent':True},'artifact.export':{'source':other,'base':oid,'retention_handle':handle},'artifact.import':{'artifact_handle':handle},'candidate.create':{'base':oid,'sources':[{'oid':other,'retention_handle':handle}],'commit':commit},'candidate.show':{'candidate_id':handle},'publish':{'candidate_id':handle,'target':'refs/heads/main','expected_old':oid},'operation.show':{'target_operation_id':handle},'operation.reconcile':dict(target_operation_id=handle,expected_generation=1),'operation.resolve':dict(target_operation_id=handle,expected_generation=1,disposition='abandon',reason='old publisher stopped',old_publishers_stopped=True,evidence={'fixture':'process cleanup complete'}),'retention.release':dict(handle_id=handle,expected_generation=1,refs=[{'name':f'refs/aq-git/checkpoints/{handle}','oid':'a'*40}],reason='handoff acknowledged'),'repo.cache-evict':dict(expected_storage_generation=1,reconstructible=True,reason='rehydratable cache'),'recovery.clear-fence':dict(expected_incarnation=handle,reason='environment stopped',evidence={'fixture':'cleanup complete'},old_environment_stopped=True)})
 params['workspace.snapshot']={'workspace_id':handle,'expected_generation':1,'expected_head':oid,'quiescent':True}
+paths=['hello','unchanged']
+selection_sha256=hashlib.sha256(b''.join(path.encode() + bytes(1) for path in sorted(paths))).hexdigest()
+params['diff.patch.paths']=dict(params['diff.patch'],paths=paths,selection_sha256=selection_sha256)
 mutations={'repo.register','repo.binding-update','repo.sync','repo.retain_ref','ref.delete','repo.cache-evict','workspace.create','workspace.checkpoint','workspace.retire','workspace.snapshot','artifact.export','artifact.import','candidate.create','publish','operation.reconcile','operation.resolve','retention.release','maintenance','recovery.clear-fence'}
 rootops={'capabilities','service.metrics','doctor','recovery.clear-fence'}
 def example_request(op):
@@ -92,6 +105,8 @@ def example_request(op):
         envelope['operation_id'] = operation
         if op not in rootops:
             envelope['expected_binding_generation'] = 0 if op == 'repo.register' else 1
+    if op == 'diff.patch.paths':
+        envelope['expected_binding_generation'] = 1
     return envelope
 
 def write_request_examples():
@@ -110,7 +125,7 @@ retention=dict(version=1,id=handle,repository_id=uid,binding_generation=1,genera
 manifest=dict(format_version=1,repository_id=uid,repository_identity='fixture',binding_generation=1,transfer_id=handle,object_format='sha1',base=oid,source=other,prerequisites=[],bundle_size=128,bundle_sha256='c'*64,producer_installation_id=operation,reference_only=False,caller_correlation={})
 candidate=dict(candidate_id=handle,state='ready',base=oid,sources=[{'oid':other,'retention_handle':handle}],merge_profile='git-ort-v1',git_version='git version 2.43.0',commit=commit,supersedes=None,candidate=other,clean_prefix=other,conflict_step=None,conflicting_paths=[],conflict_paths_truncated=False,conflict_path_count=0,retention_handle=handle)
 results={
- 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True},performance_acceptance='not_certified'),
+ 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536),performance_acceptance='not_certified'),
  'service.metrics':dict(git=dict(spawns=0,active=0,duration_micros=0,output_bytes=0,timeouts=0,output_limits=0),queries=dict(cache_bytes=0,cache_entries=0,object_exchanges=0)),
  'doctor':dict(state_format=1,inspected_operations=0,inspection_limit=1000,findings=[],process_incarnation=None),
  'repo.register':binding_result,'repo.show':binding_result,'repo.binding-update':dict(binding_result,binding_generation=2),
@@ -140,6 +155,8 @@ results={
  'maintenance':dict(kind='indexes',pruned=False),
  'recovery.clear-fence':dict(cleared_incarnation=handle,local_cleanup_attested=True,remote_effects_resolved=False),
 }
+patch=base64.b64decode(results['diff.patch']['patch']['value'])
+results['diff.patch.paths']=dict(results['diff.patch'],repository_id=uid,binding_generation=1,selection_sha256=selection_sha256,size=len(patch),sha256=hashlib.sha256(patch).hexdigest())
 def write_response_examples():
     for op,result in results.items():
         response=dict(protocol_version=1,request_id=op+'-example',ok=True,result=result)

@@ -312,6 +312,21 @@ impl GitRunner {
     pub fn run(&self, cwd: &Path, args: &[String]) -> Result<GitOutput> {
         self.run_with(cwd, args, &[], &[], self.limits.timeout)
     }
+    pub(crate) fn run_bounded(
+        &self,
+        cwd: &Path,
+        args: &[std::ffi::OsString],
+        stdout_limit: usize,
+    ) -> Result<GitOutput> {
+        self.run_internal(
+            cwd,
+            args,
+            RunOptions {
+                stdout_limit: Some(stdout_limit),
+                ..RunOptions::new(self.limits.timeout)
+            },
+        )
+    }
     pub fn run_with(
         &self,
         cwd: &Path,

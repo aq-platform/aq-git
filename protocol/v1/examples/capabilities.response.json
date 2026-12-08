@@ -19,6 +19,7 @@
       "tree",
       "diff",
       "diff.patch",
+      "diff.patch.paths",
       "blob",
       "contains",
       "query.batch",
@@ -44,6 +45,11 @@
     ],
     "git": {
       "checkpoint_author": true
+    },
+    "limits": {
+      "diff_patch_bytes": 4194304,
+      "diff_patch_max_paths": 2048,
+      "diff_patch_path_bytes": 65536
     },
     "performance_acceptance": "not_certified"
   }
