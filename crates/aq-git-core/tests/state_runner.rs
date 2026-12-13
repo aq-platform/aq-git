@@ -316,3 +316,84 @@ fn controlled_pack_profile_is_bounded() {
         assert_eq!(output.stdout, value.as_bytes());
     }
 }
+
+#[test]
+fn repeated_runs_reap_children_and_join_fallback_threads_on_all_outcomes() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("git-fixture");
+    std::fs::write(&script, "#!/bin/sh\nwhile [ \"${1-}\" = -c ]; do shift 2; done\ncase \"$1\" in ok) exit 0;; fail) exit 1;; output) while :; do printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done;; wait) exec sleep 30;; esac\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    let owned_children = || {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .map(|task| {
+                std::fs::read_to_string(task.unwrap().path().join("children"))
+                    .unwrap()
+                    .split_whitespace()
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let baseline = (threads(), owned_children());
+    for fallback in [false, true] {
+        let runner = GitRunner::with_limits(
+            script.clone(),
+            GitLimits {
+                max_output_bytes: 64,
+                timeout: Duration::from_secs(2),
+                ..GitLimits::default()
+            },
+        );
+        let runner = if fallback {
+            runner.without_pidfd_for_testing()
+        } else {
+            runner
+        };
+        for _ in 0..30 {
+            assert!(
+                runner
+                    .run(temp.path(), &["ok".into()])
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(
+                !runner
+                    .run(temp.path(), &["fail".into()])
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert_eq!(
+                runner
+                    .run(temp.path(), &["output".into()])
+                    .unwrap_err()
+                    .code,
+                "output_limit"
+            );
+            assert_eq!(
+                runner
+                    .run_with(
+                        temp.path(),
+                        &["wait".into()],
+                        &[],
+                        &[],
+                        Duration::from_millis(20)
+                    )
+                    .unwrap_err()
+                    .code,
+                "git_timeout"
+            );
+            {
+                let _cancelled = aq_git_core::git::DeadlineScope::new(Duration::ZERO);
+                assert_eq!(
+                    runner.run(temp.path(), &["ok".into()]).unwrap_err().code,
+                    "deadline_exceeded"
+                );
+            }
+            assert_eq!(runner.metrics().active, 0);
+            assert_eq!((threads(), owned_children()), baseline);
+        }
+    }
+}

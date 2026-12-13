@@ -26,7 +26,9 @@ pub(super) fn run_server(
         .map(|path| start_git_http(path, service.clone(), runtime_dir))
         .transpose()?;
     let sweeper = start_temp_pack_sweeper(service.clone())?;
+    let health = crate::health::HealthMonitor::start(service.clone())?;
     let served = runtime.block_on(serve(socket, service, runtime_dir));
+    health.stop();
     sweeper.stop();
     if let Some((server, path, identity)) = git_http {
         stop_git_http(server, &path, identity);

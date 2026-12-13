@@ -753,3 +753,120 @@ fn socket_client_rejects_unsupported_and_contradictory_response_envelopes() {
 
 // Git smart-HTTP endpoint for task attempts (Epic 0 G2).
 mod git_http;
+
+#[test]
+fn live_guard_reaps_orphans_and_workers_return_to_baseline_after_many_operations() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0.id() as i32, libc::SIGTERM);
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let wrapper = temp.path().join("orphan-git");
+    // Each invocation leaves an escaped helper to the guard, as daemonizing
+    // Git/SSH/credential helpers can. Synchronize setsid before parent exit so
+    // ordinary process-group cleanup cannot hide the subreaper defect.
+    let script = format!(
+        r#"#!/usr/bin/python3
+import os, sys, time
+read, write = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(read)
+    os.setsid()
+    os.write(write, b'x')
+    os._exit(0)
+os.close(write)
+os.read(read, 1)
+os.close(read)
+mode = open({mode:?}).read().strip()
+if mode == 'fail':
+    sys.exit(1)
+if mode == 'timeout':
+    time.sleep(30)
+os.execv({git:?}, [{git:?}, '--version'])
+"#,
+        mode = temp.path().join("mode").to_str().unwrap(),
+        git = test_git::executable().to_str().unwrap()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mode = temp.path().join("mode");
+    std::fs::write(&mode, "ok").unwrap();
+    let socket = temp.path().join("socket");
+    let root = temp.path().join("state");
+    let server = Server(
+        bin_with_git(&wrapper)
+            .arg("--state-dir")
+            .arg(&root)
+            .arg("--listen")
+            .arg(&socket)
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until(|| UnixStream::connect(&socket).is_ok());
+    let engine = children(server.0.id())[0];
+    let threads = || {
+        std::fs::read_dir(format!("/proc/{engine}/task"))
+            .unwrap()
+            .count()
+    };
+    let baseline = aq_git_protocol::SOCKET_IO_WORKERS + 3; // main, sweeper, monitor
+    wait_until(|| threads() == baseline);
+    let stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    for (kind, count) in [("ok", 520), ("fail", 10), ("timeout", 10)] {
+        std::fs::write(&mode, kind).unwrap();
+        for item in 0..count {
+            let request = json!({"protocol_version":1,"request_id":format!("{kind}-{item}"),
+                "operation":"service.health","deadline_ms":if kind == "timeout" {100} else {2000},"params":{}});
+            writeln!(stream.get_mut(), "{request}").unwrap();
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["ok"], true, "{response}");
+            assert!(
+                response["result"]["process"]["own_threads"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+            if kind != "ok" {
+                assert_eq!(response["result"]["status"], "unhealthy");
+                assert_eq!(
+                    response["result"]["git_error_code"],
+                    if kind == "fail" {
+                        "git_failed"
+                    } else {
+                        "deadline_exceeded"
+                    }
+                );
+            }
+        }
+        // Guard must retain only its still-live engine, even before shutdown.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while children(server.0.id()) != vec![engine] && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            children(server.0.id()),
+            vec![engine],
+            "unreaped adopted children after {count} {kind} operations"
+        );
+    }
+    drop(stream);
+    std::fs::write(&mode, "ok").unwrap();
+    wait_until(|| threads() == baseline);
+    assert_eq!(children(server.0.id()), vec![engine]);
+}

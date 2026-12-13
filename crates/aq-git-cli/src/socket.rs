@@ -231,26 +231,29 @@ pub(super) async fn serve_connection(
         let writer = writer.clone();
         let service = service.clone();
         pending.spawn(async move {
-            let _admission = admission;
             let request_id = request.request_id.clone();
-            let bytes = tokio::task::spawn_blocking(move || {
+            let executed = tokio::task::spawn_blocking(move || {
+                // Blocking work survives cancellation of its async waiter. Keep
+                // both permits with that work until execution/encoding ends.
+                let _permit = permit;
                 // Encode and destroy the potentially large response on its
                 // allocating worker, keeping socket runtime workers available.
                 let response = service.execute_admitted(request, admitted_at);
-                encode_frame(&response)
+                (encode_frame(&response), admission)
             })
-            .await
-            .unwrap_or_else(|_| {
-                encode_frame(&Response::failure(
-                    request_id,
-                    "io_error",
-                    "Request executor failed",
-                    json!({}),
-                ))
-            });
-            // Free computation capacity before exposing response bytes. Output
-            // remains globally bounded by the separate admission permit.
-            drop(permit);
+            .await;
+            let (bytes, _admission) = match executed {
+                Ok(result) => (result.0, Some(result.1)),
+                Err(_) => (
+                    encode_frame(&Response::failure(
+                        request_id,
+                        "io_error",
+                        "Request executor failed",
+                        json!({}),
+                    )),
+                    None,
+                ),
+            };
             if let Ok(bytes) = bytes {
                 let _ =
                     send_bytes_with_timeout(&writer, &bytes, std::time::Duration::from_secs(10))
@@ -438,6 +441,51 @@ mod tests {
             reading.await.unwrap().unwrap(),
             b"{\"request_id\":\"kept\"}"
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_connection_keeps_permits_until_blocking_work_finishes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let gate = dir.path().join("gate");
+        let name = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let script = dir.path().join("git");
+        std::fs::write(&script, format!("#!/bin/sh\nprintf ready > '{}'\nread token < '{}'\nprintf 'git version fixture\\n'\n", ready.display(), gate.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let service = Arc::new(
+            RepositoryService::from_state_root_with_git(
+                StateRoot::open(dir.path().join("state")).unwrap(),
+                script,
+            )
+            .unwrap(),
+        );
+        let capacity = Admission::new();
+        for _ in 0..20 {
+            let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            let serving = tokio::spawn(serve_connection(server, service.clone(), capacity.clone()));
+            peer.write_all(b"{\"protocol_version\":1,\"request_id\":\"cancel\",\"operation\":\"service.health\",\"params\":{}}\n").await.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !ready.exists() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+            serving.abort();
+            assert!(serving.await.unwrap_err().is_cancelled());
+            // Dropping the JoinSet aborted the response task, but the admitted
+            // synchronous operation must still own both capacity reservations.
+            tokio::task::yield_now().await;
+            assert_eq!(capacity.reads.available_permits(), 31);
+            assert_eq!(capacity.admitted.available_permits(), 63);
+            std::fs::write(&gate, b"go\n").unwrap();
+            while capacity.admitted.available_permits() != 64 {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(capacity.reads.available_permits(), 32);
+            assert_eq!(service.repositories.runner.metrics().active, 0);
+            std::fs::remove_file(&ready).unwrap();
+        }
     }
     #[tokio::test]
     async fn bounds_before_allocation() {
