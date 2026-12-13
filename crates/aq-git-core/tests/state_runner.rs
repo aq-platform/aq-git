@@ -319,6 +319,27 @@ fn controlled_pack_profile_is_bounded() {
 
 #[test]
 fn repeated_runs_reap_children_and_join_fallback_threads_on_all_outcomes() {
+    // Sibling tests spawn their own Git children and threads. Measure process-wide
+    // counts in a separate copy of this test binary running only this fixture.
+    const ISOLATED: &str = "AQ_GIT_RUNNER_LIFECYCLE_TEST";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repeated_runs_reap_children_and_join_fallback_threads_on_all_outcomes",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated runner lifecycle test failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("git-fixture");
     std::fs::write(&script, "#!/bin/sh\nwhile [ \"${1-}\" = -c ]; do shift 2; done\ncase \"$1\" in ok) exit 0;; fail) exit 1;; output) while :; do printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done;; wait) exec sleep 30;; esac\n").unwrap();

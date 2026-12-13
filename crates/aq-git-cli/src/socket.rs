@@ -445,6 +445,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelling_connection_keeps_permits_until_blocking_work_finishes() {
         use std::os::unix::fs::PermissionsExt;
+        let _no_concurrent_socket_restart = GIT_SPAWN_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("ready");
         let gate = dir.path().join("gate");

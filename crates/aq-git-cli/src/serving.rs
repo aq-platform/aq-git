@@ -311,6 +311,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_server_sockets_rebind_and_serve_without_matching_records() {
+        let _no_concurrent_git_spawn = GIT_SPAWN_TEST_LOCK.lock().await;
         for missing_records in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let runtime = temp.path().join("run");
