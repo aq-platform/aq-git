@@ -251,7 +251,7 @@ impl RepositoryService {
         Ok(())
     }
     fn dispatch(&self, r: &Request) -> Result<Value> {
-        if ["capabilities", "service.metrics"].contains(&r.operation.as_str())
+        if ["capabilities", "service.metrics", "service.health"].contains(&r.operation.as_str())
             && !r.params.as_object().is_some_and(|p| p.is_empty())
         {
             return Err(Error::new(
@@ -261,10 +261,11 @@ impl RepositoryService {
         }
         match r.operation.as_str() {
             "capabilities" => Ok(self.capabilities()),
+            "service.health" => Ok(self.health()),
             "service.metrics" => Ok(
                 json!({"queries":self.repositories.query_metrics(),"git":self.repositories.runner.metrics(),
                     "heavy":{"active":self.repositories.heavy_budget.active(),"limit":self.repositories.heavy_budget.limit()},
-                    "durability":crate::operations::durability_metrics()}),
+                    "durability":crate::operations::durability_metrics(),"process":crate::health::ProcessHealth::sample()}),
             ),
             "operation.show" => {
                 #[derive(serde::Deserialize)]
@@ -308,6 +309,28 @@ impl RepositoryService {
             "operation is not implemented or enabled",
         ))
     }
+    /// Bounded spawn probe plus task pressure; callable without repository state.
+    pub fn health(&self) -> Value {
+        let process = crate::health::ProcessHealth::sample();
+        let probe = self.repositories.runner.run_with(
+            self.root.path(),
+            &["--version".into()],
+            &[],
+            &[],
+            std::time::Duration::from_secs(2),
+        );
+        let error = match probe {
+            Ok(output) if output.status.success() => None,
+            Ok(_) => Some("git_failed".to_string()),
+            Err(error) => Some(error.code),
+        };
+        let status = if error.is_some() {
+            "unhealthy"
+        } else {
+            process.status
+        };
+        json!({"status":status,"process":process,"git_error_code":error})
+    }
     pub fn capabilities(&self) -> Value {
         let git_verification =
             match crate::git::capabilities::cached_report(&self.root, &self.repositories.runner) {
@@ -321,7 +344,12 @@ impl RepositoryService {
                 Ok(labels) => (labels, "available"),
                 Err(_) => (Vec::new(), "invalid_configuration"),
             };
-        let mut operations = vec!["capabilities", "operation.show", "service.metrics"];
+        let mut operations = vec![
+            "capabilities",
+            "operation.show",
+            "service.metrics",
+            "service.health",
+        ];
         operations.extend(crate::repository::OPERATIONS);
         operations.extend(crate::retain_ref::OPERATIONS);
         operations.extend(crate::workspace::OPERATIONS);

@@ -7,6 +7,7 @@ use clap::Parser;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+mod health;
 mod recovery;
 mod response;
 mod serving;
@@ -16,6 +17,10 @@ use response::{exit_code, print_response};
 use serving::run_server;
 use socket::client;
 type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+// A Git child can inherit the restart fixture's sockets and state lock until exec.
+#[cfg(test)]
+static GIT_SPAWN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Parser, Debug)]
 #[command(name = "aq-git", version, about = "Bounded local repository service")]
@@ -100,6 +105,8 @@ fn run(args: Args) -> Result<i32, Box<dyn std::error::Error>> {
         // Git and core work use the separately admitted blocking executor.
         // Keep socket scheduling bounded independently of host CPU count.
         .worker_threads(aq_git_protocol::SOCKET_IO_WORKERS)
+        .max_blocking_threads(64)
+        .thread_keep_alive(std::time::Duration::from_secs(1))
         .enable_all()
         .build()?;
     if operation == "serve" {

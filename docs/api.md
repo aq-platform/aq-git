@@ -28,7 +28,7 @@ Responses contain `protocol_version`, `request_id`, `ok`, and exactly one of `re
 
 | Operation | Parameters |
 | --- | --- |
-| `capabilities`, `service.metrics`, `doctor` | `{}`; no implicit remote access |
+| `capabilities`, `service.metrics`, `service.health`, `doctor` | `{}`; no implicit remote access |
 | `repo.register` | `{binding:{identity,mode,binding_generation?,object_format?,allowed_refs?,allowed_targets?,allowed_target_prefixes?,remote_url?,credential_profile?,allow_file_transport?,feature_profile?}}`; the flat binding form is also accepted |
 | `repo.show` | `{}` |
 | `repo.binding-update` | `{binding:<complete replacement including repository_id>,reason}`; drained transition with live-resource blockers |
@@ -159,3 +159,16 @@ A try ref `refs/heads/aq-try/<attempt-id>` exists only in the central repository
 With this feature, `publish` also accepts `source_ref` instead of `candidate_id`: a task branch `refs/heads/aq/*` of the repository, published at its current commit (`{source_ref,target,expected_old,expected_source?,update?}`; giving both is `invalid_request`, and a missing branch is `object_unavailable`). When supplied, the typed SHA-1 OID `expected_source` must match the task commit resolved for this publication. A mismatch returns `source_moved` before a push. Retries use the selected commit in the recorded operation. Target, lease, update-mode, hold and reconciliation rules are those of a candidate publication; the branch itself keeps the commit, so no retention dependency is taken. `ref.delete` removes a published task branch from the repository and from the remote when its target prefix (for example `refs/heads/aq/`) is in `allowed_target_prefixes`.
 
 Settings in `git_http_limits.json` in the state root (all optional): `max_header_bytes`, `max_upload_request_bytes`, `max_connections`, `io_timeout_secs`, `git_timeout_secs`, `gc_interval_secs` (default 3600; `0` disables the periodic `git gc --auto` of every present repository, which runs with the repository drained like `maintenance`), and `gc_auto_objects` (Git's `gc.auto` for that pass; default 6700, Git's own default). Git's default prune expiry applies, so unreachable objects (for example from overwritten task branches) are removed after two weeks.
+
+### Service process health
+
+`service.health` takes empty `params` and no repository ID. It returns a bounded
+Git spawn check and Linux task pressure. `status` is `healthy`, `warning`
+(at least 80% of the cgroup PID limit), `unhealthy` (spawn check fails or PID
+limit reached), or `unknown` (task accounting unavailable). `git_error_code`
+is null on a successful probe. `process` includes `processes`, `threads`,
+`own_threads`, `pids_current`, `pids_limit`, `warning_percent`, and pressure
+`status`. `service.metrics.process` exposes the same accounting without the
+Git probe. These counts are snapshots, and `/proc` visibility can differ from
+the cgroup's scope. See [supervisor alerts](operations.md#process-health-and-supervisor-alerts)
+for sustained-health notifications.

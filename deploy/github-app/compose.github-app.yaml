@@ -1,5 +1,6 @@
 services:
   aq-git:
+    init: true
     volumes:
       - type: bind
         source: /var/lib/aq-git-github-app

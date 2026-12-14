@@ -118,3 +118,43 @@ Both transports apply to advertisement, fetch, push and reconciliation. New bran
 ## Verifying rejection classification
 
 `publication_rejection_classification_v1` (see [API](api.md)) is verified in two separate steps. Source tests: `cargo test -p aq-git-core --test publication rejection` exercises exact-target matching, ambiguity, sanitization, old-record replay and non-redispatch against canned porcelain output. Deployed capability: only the running service's own `capabilities` response (`capability_tokens` contains the token, `publication.rejection_classes` lists the closed set) shows that it is enabled; a passing source test, a merged change or an image tag does not. A historical `remote_rejected` result without `rejection_class` was never classified, and its cause cannot be inferred later; do not redispatch a publication to obtain one.
+
+## Process health and supervisor alerts
+
+`service.health` runs a Git spawn probe with a two-second budget (also bounded by
+its request deadline). It returns `status`, `git_error_code`, and `process`:
+visible process count, total visible threads, engine threads, cgroup
+`pids_current` and `pids_limit`, and `warning_percent` (80). Threads and zombies
+consume cgroup PID slots; visible process count alone cannot diagnose exhaustion.
+`pids_limit: null` means unlimited when `pids_current` is available; missing
+cgroup telemetry yields `unknown`, never an invented 512 limit. The same process
+snapshot is included in `service.metrics` without a spawn probe.
+
+The foreground server samples health every 30 seconds on a separate monitor
+thread, independent of socket admission and Tokio's blocking executor. At 80%
+PID usage it logs `service_health` warnings. After 60 continuous seconds of
+warning, unhealthy, or unknown status it emits `service_health_alert` with
+`severity: critical` and `attention_required: true`; it repeats every five
+minutes until recovery. A successful spawn alone does not clear task pressure.
+Recovery emits `service_health_recovered`. The first alert occurs on the first
+sample at or after 60 seconds; probe duration can add sampling delay.
+
+Set `AQ_GIT_ALERT_SOCKET` to a supervisor-owned Unix datagram socket, mounted
+inside the container, to deliver these JSON alert/recovery events directly to
+the supervisor's attention/notification receiver. Sends are nonblocking and do
+not create subprocesses. Delivery failure emits
+`service_health_alert_delivery_failed` and retries on the next alert interval.
+Always route critical `service_health_alert` stderr events to the operator's
+notification system as well. The default is structured stderr; this repository
+cannot provision or attest the external pager or its routing. Test the receiver
+and paging route during deployment; a container health label alone does not
+notify anyone.
+
+The lifecycle guard reaps adopted helpers continuously while preserving the
+engine PID for signal forwarding, then terminates/reaps remaining descendants
+on shutdown. The GitHub App Compose overlay also enables `init: true` for
+orphans after guard death. An init process alone cannot fix zombies retained by
+a live subreaper. Tokio's blocking executor is capped at 64 threads and releases
+idle threads after one second; cancellation retains admission permits until
+synchronous work actually finishes. Accepted mutations still complete or reach
+their execution deadline when the client disconnects.

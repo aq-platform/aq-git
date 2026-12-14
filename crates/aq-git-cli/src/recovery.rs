@@ -43,14 +43,29 @@ fn wait_for_engine(engine: libc::pid_t) -> CliResult<()> {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         let result = unsafe {
             libc::waitid(
-                libc::P_PID,
-                engine as libc::id_t,
+                libc::P_ALL,
+                0,
                 info.as_mut_ptr(),
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
         if result == 0 {
-            break;
+            let pid = unsafe { info.assume_init().si_pid() };
+            if pid == engine {
+                break;
+            }
+            // The guard is the subreaper, including while the engine lives.
+            // Reap adopted Git helpers now, not only during shutdown. WNOWAIT
+            // reserves the engine PID until signal forwarding is disabled.
+            loop {
+                if unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == pid {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            continue;
         }
         if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return Err(std::io::Error::last_os_error().into());

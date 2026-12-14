@@ -26,7 +26,9 @@ pub(super) fn run_server(
         .map(|path| start_git_http(path, service.clone(), runtime_dir))
         .transpose()?;
     let sweeper = start_temp_pack_sweeper(service.clone())?;
+    let health = crate::health::HealthMonitor::start(service.clone())?;
     let served = runtime.block_on(serve(socket, service, runtime_dir));
+    health.stop();
     sweeper.stop();
     if let Some((server, path, identity)) = git_http {
         stop_git_http(server, &path, identity);
@@ -309,6 +311,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_server_sockets_rebind_and_serve_without_matching_records() {
+        let _no_concurrent_git_spawn = GIT_SPAWN_TEST_LOCK.lock().await;
         for missing_records in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let runtime = temp.path().join("run");

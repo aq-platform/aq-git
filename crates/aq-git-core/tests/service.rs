@@ -2,7 +2,7 @@
 mod service_fixture;
 #[path = "../../test-support/mod.rs"]
 mod test_git;
-use aq_git_core::RepositoryService;
+use aq_git_core::{RepositoryService, state::StateRoot};
 use aq_git_protocol::Request;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -216,4 +216,51 @@ fn genuine_unsupported_feature_is_terminal_and_replays_without_git() {
         "unsupported_feature"
     );
     assert_eq!(service.repositories.runner.metrics().spawns, spawns);
+}
+
+#[test]
+fn service_health_reports_spawn_failure_and_metrics_do_not_spawn() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = RepositoryService::from_state_root_with_git(
+        StateRoot::open(temp.path().join("state")).unwrap(),
+        temp.path().join("missing-git"),
+    )
+    .unwrap();
+    let mut request = Request {
+        protocol_version: 1,
+        request_id: "health".into(),
+        operation: "service.metrics".into(),
+        repository_id: None,
+        operation_id: None,
+        expected_binding_generation: None,
+        deadline_ms: None,
+        params: json!({}),
+    };
+    let metrics = service.execute(request.clone());
+    assert!(metrics.ok);
+    assert!(
+        metrics.result.unwrap()["process"]["own_threads"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(service.repositories.runner.metrics().spawns, 0);
+    request.operation = "service.health".into();
+    let response = service.execute(request.clone());
+    assert!(response.ok);
+    let health = response.result.unwrap();
+    assert_eq!(health["status"], "unhealthy");
+    assert_eq!(health["git_error_code"], "git_spawn");
+    assert_eq!(service.repositories.runner.metrics().active, 0);
+    request.params = json!({"unexpected":true});
+    assert_eq!(
+        service.execute(request).error.unwrap().code,
+        "invalid_request"
+    );
+    assert!(
+        service.capabilities()["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("service.health"))
+    );
 }
