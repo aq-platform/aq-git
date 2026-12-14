@@ -62,3 +62,34 @@ gh api 'repos/{owner}/{repo}' --jq '"AQ_GITHUB_REPOSITORY=" + .full_name + "\nAQ
 Save those two lines in `/etc/aq-git/repositories/PROJECT.env`, replacing `PROJECT` with a unique local name. Install the current refresh helper and the two `aq-git-github-app@.*` template units at the paths used above. Run `systemctl daemon-reload`, start `aq-git-github-app@PROJECT.service`, then enable `aq-git-github-app@PROJECT.timer` with `--now`. Each instance requests a token for one repository and verifies the name, ID and permissions returned by GitHub.
 
 Mount `/var/lib/aq-git-github-app-PROJECT` read-only into central aq-git at a unique directory. Add a named `https_token` entry to its existing credential profile map. Set `remote_url` to the exact repository HTTPS URL including `.git`, and `token_path` to `repository.token` inside that instance's mounted directory. Reference the new profile from the repository binding. Verify the token is readable by aq-git's UID and run the publication and cleanup check above before enrolling AQ tasks. Each timer can be stopped and each repository disabled independently.
+
+## Dynamic onboarding with AQ Server
+
+Existing timer-backed profiles can coexist with the server issuer. Add one
+entry to the administrator's credential profile map. Preserve its other
+entries.
+
+```json
+{
+  "aq-github-app": {
+    "kind": "github_app",
+    "token_dir": "/run/aq-git-github-app/onboarded"
+  }
+}
+```
+
+Give AQ Server write access to a dedicated private directory shared read-only
+with central aq-git. Both services use the same UID. Keep static profiles,
+App keys and host login files outside that directory. Configure the server's
+`onboarding.github_app_token_dir` to its own mount of the directory. The
+operator sets this up once. Subsequent repository additions require no
+profile edits or service restarts.
+
+Each file is named `<repository UUID>-<lowercase SHA256 of exact remote URL>.json`.
+The private file contains `repository_id`, `remote_url`, `token` and
+`expires_at_ms`. The server replaces files atomically with mode 0600.
+Central Git requires a canonical HTTPS GitHub URL, matching identity, and
+more than 30 seconds of remaining validity. It rereads the file for every
+remote operation. The existing per-remote helper consumes the same in-memory
+snapshot used for redaction. If the grant expires or disappears, Git refuses
+the operation. It never falls back to a different profile.

@@ -2,6 +2,7 @@
 use super::GitOutput;
 use crate::{Error, Result, repository::Binding, state::StateRoot};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -25,6 +26,9 @@ pub(crate) enum Profile {
         remote_url: String,
         private_key_path: PathBuf,
         known_hosts_path: PathBuf,
+    },
+    GithubApp {
+        token_dir: PathBuf,
     },
     HttpsToken {
         remote_url: String,
@@ -153,10 +157,56 @@ fn read_token(token_path: &Path) -> Result<Vec<u8>> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
+    validate_token(bytes)
+}
+
+fn validate_token(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if !(1..=65_536).contains(&bytes.len()) || !bytes.iter().all(|b| b.is_ascii_graphic()) {
         return Err(invalid());
     }
     Ok(bytes)
+}
+
+/// Owner-provisioned short-lived grant, bound to both the AQ repository ID
+/// and the exact canonical GitHub remote. A token file never contains a key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppGrant {
+    repository_id: uuid::Uuid,
+    remote_url: String,
+    expires_at_ms: i64,
+    token: String,
+}
+
+fn app_token(dir: &Path, repository: &str, remote: &str) -> Result<Vec<u8>> {
+    let repository = uuid::Uuid::parse_str(repository).map_err(|_| invalid())?;
+    let (owner, repo) = remote
+        .strip_prefix("https://github.com/")
+        .and_then(|path| path.strip_suffix(".git"))
+        .and_then(|path| path.split_once('/'))
+        .ok_or_else(invalid)?;
+    for part in [owner, repo] {
+        if matches!(part, "" | "." | "..")
+            || part.len() > 100
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        {
+            return Err(invalid());
+        }
+    }
+    let digest = hex::encode(Sha256::digest(remote.as_bytes()));
+    let file = dir.join(format!("{repository}-{digest}.json"));
+    let grant: AppGrant =
+        serde_json::from_slice(&read_file(&file, true)?).map_err(|_| invalid())?;
+    if grant.repository_id != repository
+        || repository.is_nil()
+        || grant.remote_url != remote
+        || grant.expires_at_ms <= chrono::Utc::now().timestamp_millis() + 30_000
+    {
+        return Err(invalid());
+    }
+    validate_token(grant.token.into_bytes())
 }
 
 impl RemoteAuth {
@@ -207,6 +257,11 @@ impl RemoteAuth {
                 }
                 auth.use_ssh_key(private_key_path, known_hosts_path)?;
             }
+            Profile::GithubApp { token_dir } => {
+                let (host, path) = https_scope(url)?;
+                let material = app_token(token_dir, &binding.repository_id, url)?;
+                auth.use_https_token(material, host, path)?;
+            }
             Profile::HttpsToken {
                 remote_url,
                 token_path,
@@ -215,7 +270,7 @@ impl RemoteAuth {
                     return Err(invalid());
                 }
                 let (host, path) = https_scope(url)?;
-                auth.use_https_token(token_path, host, path)?;
+                auth.use_https_token(read_token(token_path)?, host, path)?;
             }
         }
         Ok(auth)
@@ -237,8 +292,8 @@ impl RemoteAuth {
         ));
         Ok(())
     }
-    fn use_https_token(&mut self, token_path: &Path, host: &str, path: &str) -> Result<()> {
-        self.material = read_token(token_path)?;
+    fn use_https_token(&mut self, material: Vec<u8>, host: &str, path: &str) -> Result<()> {
+        self.material = material;
         // Use the same validated bytes for authentication and redaction even if
         // the operator replaces the token file before Git calls its helper.
         let snapshot = token_snapshot(&self.material)?;
@@ -337,6 +392,68 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+
+    #[test]
+    fn app_grants_are_private_reloaded_and_bound_to_one_exact_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path().join("state")).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let remote = "https://github.com/org/repo.git";
+        let expires = chrono::Utc::now().timestamp_millis() + 600_000;
+        let path = dir
+            .path()
+            .join(format!("{id}-{}.json", hex::encode(Sha256::digest(remote))));
+        let write =
+            |repo: uuid::Uuid, url: &str, expiry: i64, token: &str| {
+                std::fs::write(&path, serde_json::to_vec(&json!({
+                "repository_id":repo, "remote_url":url, "expires_at_ms":expiry, "token":token
+            })).unwrap()).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            };
+        root.write_json(
+            "credential_profiles.json",
+            &json!({"aq-github-app":{"kind":"github_app","token_dir":dir.path()}}),
+        )
+        .unwrap();
+        let mut binding: Binding = serde_json::from_value(json!({
+            "repository_id":id,"binding_generation":1,"identity":"github.com/org/repo",
+            "mode":"central","object_format":"sha1","remote_url":remote,"credential_profile":"aq-github-app"
+        })).unwrap();
+        let load = |b: &Binding| RemoteAuth::load(&root, None, b);
+        assert!(load(&binding).is_err());
+        write(id, remote, expires, "synthetic-token");
+        let first = load(&binding).unwrap();
+        write(id, remote, expires, "rotated");
+        assert_eq!(load(&binding).unwrap().material, b"rotated");
+        assert_eq!(first.material, b"synthetic-token");
+        for url in [
+            "https://other.test/org/repo.git",
+            "https://github.com/org/other.git",
+            "https://github.com/org/../repo.git",
+        ] {
+            binding.remote_url = Some(url.into());
+            assert!(load(&binding).is_err());
+        }
+        binding.remote_url = Some(remote.into());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load(&binding).is_err());
+        for (other, url, exp, value) in [
+            (uuid::Uuid::new_v4(), remote, expires, "synthetic"),
+            (
+                id,
+                "https://github.com/other/repo.git",
+                expires,
+                "synthetic",
+            ),
+            (id, remote, expires - 600_000, "synthetic"),
+            (id, remote, expires, "credential\nother"),
+        ] {
+            write(other, url, exp, value);
+            assert!(load(&binding).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(load(&binding).is_err());
+    }
 
     #[test]
     fn https_helper_is_scoped_get_only_and_not_persistent() {
