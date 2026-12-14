@@ -345,18 +345,26 @@ fn repeated_runs_reap_children_and_join_fallback_threads_on_all_outcomes() {
     std::fs::write(&script, "#!/bin/sh\nwhile [ \"${1-}\" = -c ]; do shift 2; done\ncase \"$1\" in ok) exit 0;; fail) exit 1;; output) while :; do printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done;; wait) exec sleep 30;; esac\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
-    let owned_children = || {
-        std::fs::read_dir("/proc/self/task")
-            .unwrap()
-            .map(|task| {
-                std::fs::read_to_string(task.unwrap().path().join("children"))
-                    .unwrap()
-                    .split_whitespace()
-                    .count()
-            })
-            .sum::<usize>()
+    // This test thread spawns Git. Its children must be gone as soon as run returns.
+    let owned_children = || std::fs::read_to_string("/proc/thread-self/children").unwrap();
+    let (baseline_threads, baseline_children) = (threads(), owned_children());
+    let assert_idle = |runner: &GitRunner| {
+        assert_eq!(runner.metrics().active, 0);
+        assert_eq!(owned_children(), baseline_children);
+        // pthread_join can return before Linux removes the exited TID from procfs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let current = threads();
+            if current == baseline_threads {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "threads did not return to baseline: {current} vs {baseline_threads}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     };
-    let baseline = (threads(), owned_children());
     for fallback in [false, true] {
         let runner = GitRunner::with_limits(
             script.clone(),
@@ -393,19 +401,6 @@ fn repeated_runs_reap_children_and_join_fallback_threads_on_all_outcomes() {
                     .code,
                 "output_limit"
             );
-            assert_eq!(
-                runner
-                    .run_with(
-                        temp.path(),
-                        &["wait".into()],
-                        &[],
-                        &[],
-                        Duration::from_millis(20)
-                    )
-                    .unwrap_err()
-                    .code,
-                "git_timeout"
-            );
             {
                 let _cancelled = aq_git_core::git::DeadlineScope::new(Duration::ZERO);
                 assert_eq!(
@@ -413,8 +408,29 @@ fn repeated_runs_reap_children_and_join_fallback_threads_on_all_outcomes() {
                     "deadline_exceeded"
                 );
             }
-            assert_eq!(runner.metrics().active, 0);
-            assert_eq!((threads(), owned_children()), baseline);
+            assert_idle(&runner);
         }
+        // Allow for scheduled-out preflight or spawn work. Check that the
+        // deadline actually cleaned up a spawned child in each notification mode.
+        let spawns_before_timeout = runner.metrics().spawns;
+        assert_eq!(
+            runner
+                .run_with(
+                    temp.path(),
+                    &["wait".into()],
+                    &[],
+                    &[],
+                    Duration::from_secs(1)
+                )
+                .unwrap_err()
+                .code,
+            "git_timeout"
+        );
+        let metrics = runner.metrics();
+        assert_eq!(metrics.spawns, spawns_before_timeout + 1);
+        if fallback {
+            assert_eq!(metrics.waiter_fallback_runs, metrics.spawns);
+        }
+        assert_idle(&runner);
     }
 }
