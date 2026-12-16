@@ -57,25 +57,19 @@ sessions and in AQ task sessions.
   such as nextest, declare a nextest test group (`.config/nextest.toml`), as
   aq-server does.
 
-### Budgets
+### Integration test binaries
 
-`build-budget.toml` holds ratchets, and `scripts/build-budget.py` (CI) fails
-when a number goes above its recorded value:
-
-| Budget | Recorded 2026-11-05 | Rule |
-| --- | --- | --- |
-| Integration test binaries in the workspace | 14 | May only go down. |
-| Lines in one crate's lib (`src/`, minus bin targets) | target 40,000 | No crate lib may grow past the target. |
+`scripts/build-budget.py` checks the number of integration test executables
+against the recorded count in `build-budget.toml`.
 
 - Check locally with `python3 scripts/build-budget.py`.
-- **When a number goes down**, lower the recorded value in the same PR. Run
+- **When the test binary count goes down**, lower the recorded value in the same PR. Run
   `python3 scripts/build-budget.py --update`, which only ever lowers values.
   CI fails if the test binary count is below its recorded value, so a removed
-  binary cannot be quietly replaced by a new one later. Line ratchets print a
-  note instead.
-- **Raising a number** needs an explicit edit of `build-budget.toml` in its own
+  binary cannot be quietly replaced by a new one later.
+- **Raising the test binary count** needs an explicit edit of `build-budget.toml` in its own
   commit, a reason in the commit message, and the owner's review. Prefer
-  moving code into another crate or tests into an existing binary.
+  adding tests to an existing binary.
 
 ### CI wall time
 
