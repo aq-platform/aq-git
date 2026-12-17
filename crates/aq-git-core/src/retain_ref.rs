@@ -68,6 +68,14 @@ impl RetainedRef {
     }
 }
 
+/// State-root path of a ref's last retained observation.
+fn retained_ref_path(repo: &str, name: &str) -> String {
+    format!(
+        "repositories/{repo}/retained-refs/{}.json",
+        hex::encode(Sha256::digest(name.as_bytes()))
+    )
+}
+
 impl RepositoryService {
     pub(crate) fn retain_ref_handle(&self, r: &Request) -> Result<Value> {
         let p: Params = serde_json::from_value(r.params.clone())?;
@@ -95,10 +103,7 @@ impl RepositoryService {
             ));
         }
         let observation = self.observe_retained_ref(r, &binding, p.name)?;
-        let state_path = format!(
-            "repositories/{repo}/retained-refs/{}.json",
-            hex::encode(Sha256::digest(observation.name.as_bytes()))
-        );
+        let state_path = retained_ref_path(repo, &observation.name);
         // A retry that already installed its own pin must finish with that pin.
         let resume_pin = self
             .root
@@ -291,5 +296,56 @@ impl RepositoryService {
             self.root.write_json(path, observation)?;
         }
         Ok(observation.answer(op))
+    }
+
+    /// Current ownership evidence for a `repo.retain_ref` answer, kept apart
+    /// from the frozen result receipt. `replayed` is true when the answer is
+    /// the journaled result of an already completed operation. `current` is
+    /// true when the answer's handle still holds the ref's last retained head
+    /// and its pin verifies in the pool now. Only then is `synced_at_ms` the
+    /// latest verified advertisement time of that head, which a later fresh
+    /// retain of the unchanged ref may have advanced past the receipt's time.
+    pub(crate) fn retained_ref_status(&self, r: &Request, answer: &Value, replayed: bool) -> Value {
+        let current = self.current_retained_ref(r, answer).ok().flatten();
+        json!({"replayed": replayed, "current": current.is_some(),
+               "synced_at_ms": current.map(|last| last.synced_at_ms)})
+    }
+
+    fn current_retained_ref(&self, r: &Request, answer: &Value) -> Result<Option<RetainedRef>> {
+        let (Some(repo), Some(name), Some(handle)) = (
+            r.repository_id.as_deref(),
+            answer["ref"].as_str(),
+            answer["retention_handle"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        let path = retained_ref_path(repo, name);
+        let owns = |last: &RetainedRef| {
+            last.name == name
+                && last.retention_handle == handle
+                && answer["head"] == operations::wire_oid(&last.head)
+        };
+        let Some(last) = self.root.read_json::<RetainedRef>(&path)?.filter(owns) else {
+            return Ok(None);
+        };
+        let reference = last.reference();
+        let live = |pin: &RetentionRecord| {
+            pin.repository_id == repo
+                && pin.binding_generation == last.binding_generation
+                && pin.resource == RESOURCE
+                && pin.state == RetentionState::Active
+                && pin.refs == std::slice::from_ref(&reference)
+        };
+        let Some(pin) = self.root.retention(handle)?.filter(live) else {
+            return Ok(None);
+        };
+        self.verify_retention_refs(&pin)?;
+        // Linearize against release and retained-head updates, as reuse does.
+        let _state = crate::git::lock_with_deadline(&self.root.inner.mutex)?;
+        let latest = self.root.read_json::<RetainedRef>(&path)?.filter(owns);
+        let still_live = self.root.retention(handle)?.is_some_and(|pin| live(&pin));
+        Ok(latest.filter(|latest| {
+            still_live && latest.matches(&last) && latest.synced_at_ms >= last.synced_at_ms
+        }))
     }
 }

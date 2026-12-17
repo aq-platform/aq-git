@@ -134,8 +134,9 @@ impl RepositoryService {
         if let Err(error) = request.validate() {
             return Response::error(&request, error.code, error.message, error.details);
         }
+        let mut replayed = false;
         let answer = if request.is_mutation() {
-            self.mutate(&request)
+            self.mutate(&request, &mut replayed)
         } else {
             self.dispatch(&request)
         };
@@ -147,6 +148,11 @@ impl RepositoryService {
             response.operation_state = self.operation_state(request.operation_id.as_deref());
         }
         response.resource_status = self.resource_status(&response, &request);
+        if let (REPO_RETAIN_REF, Some(result)) = (request.operation.as_str(), &response.result) {
+            let status = self.retained_ref_status(&request, result, replayed);
+            let fields = response.resource_status.get_or_insert_with(|| json!({}));
+            fields["retained_ref"] = status;
+        }
         response
     }
     fn resource_status(&self, response: &Response, request: &Request) -> Option<Value> {
@@ -171,7 +177,9 @@ impl RepositoryService {
             .to_string(),
         )
     }
-    fn mutate(&self, r: &Request) -> Result<Value> {
+    /// `replayed` is set when the answer is the journaled terminal outcome of
+    /// an earlier execution of this operation ID.
+    fn mutate(&self, r: &Request, replayed: &mut bool) -> Result<Value> {
         let id = r
             .operation_id
             .as_deref()
@@ -183,6 +191,7 @@ impl RepositoryService {
         let payload = json!({"operation":r.operation,"repository_id":r.repository_id,"expected_binding_generation":r.expected_binding_generation,"params":r.params});
         if existing.is_some() {
             let record = self.root.begin_operation(id, &payload)?;
+            *replayed = record.status != OperationStatus::Pending;
             match record.status {
                 OperationStatus::Complete => return Ok(record.result.unwrap_or(Value::Null)),
                 OperationStatus::Failed => {
