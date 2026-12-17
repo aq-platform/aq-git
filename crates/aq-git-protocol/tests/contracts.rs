@@ -531,6 +531,20 @@ fn pin_update_scope_requires_every_peer_field_and_examples_match_contracts() {
     let request = load("candidate-create-pin-update.request.json");
     let request_schema = &catalog.0["request.schema.json"];
     assert!(catalog.check(request_schema, &request, "request.schema.json"));
+    let untrusted = load("candidate-create-pin-update-untrusted.request.json");
+    assert!(catalog.check(request_schema, &untrusted, "request.schema.json"));
+    let mut expected_untrusted = request.clone();
+    for field in ["request_id", "operation_id"] {
+        assert_ne!(untrusted[field], request[field]);
+        expected_untrusted[field] = untrusted[field].clone();
+    }
+    let untrusted_receipt = &untrusted["params"]["pin_update"]["delivery_receipt_id"];
+    assert_ne!(
+        untrusted_receipt,
+        &request["params"]["pin_update"]["delivery_receipt_id"]
+    );
+    expected_untrusted["params"]["pin_update"]["delivery_receipt_id"] = untrusted_receipt.clone();
+    assert_eq!(untrusted, expected_untrusted);
     assert!(
         decode_request(&serde_json::to_vec(&request).unwrap())
             .unwrap()

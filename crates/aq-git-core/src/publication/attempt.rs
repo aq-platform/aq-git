@@ -132,25 +132,20 @@ impl PublicationAttempt<'_> {
                 ));
             }
         }
-        // Revalidate pins and metadata against the exact expected old revision
-        // (or the candidate base for creation/replacement leases). A pin update
-        // must still prove its old pin and trusted delivery receipt.
-        let reference = if fast_forward && !absent(expected) {
-            expected
-        } else {
-            candidate.base.as_str()
-        };
-        if let Some(update) = &candidate.pin_update {
-            self.service
-                .authorize_pin_update(repo, &candidate.base, update)?;
+        if candidate.pin_update.is_none() {
+            let reference = if fast_forward && !absent(expected) {
+                expected
+            } else {
+                candidate.base.as_str()
+            };
+            let pool = self.service.repositories.pool_path(repo);
+            crate::gitlinks::check_final(
+                &mut |args| self.service.git_at(&pool, args),
+                reference,
+                &candidate.prefix,
+                None,
+            )?;
         }
-        let pool = self.service.repositories.pool_path(repo);
-        crate::gitlinks::check_final(
-            &mut |args| self.service.git_at(&pool, args),
-            reference,
-            &candidate.prefix,
-            candidate.pin_update.as_ref(),
-        )?;
         Ok(self.candidate_intent(params, candidate.prefix))
     }
 
@@ -206,7 +201,38 @@ impl PublicationAttempt<'_> {
                 .finish_publication(publication, "rejected", result)
                 .map(Some);
         }
+        if let Err(error) = self.check_pin_update(publication, &observed) {
+            self.reject_preflight(publication, &error.code)?;
+            return Err(error);
+        }
         Ok(None)
+    }
+
+    // Check the live lease before dispatch, including after a restart during
+    // preparation. A replacement branch can have a different pin from main.
+    fn check_pin_update(&self, publication: &PublicationRecord, observed: &str) -> Result<()> {
+        let Some(id) = publication.retained_candidate() else {
+            return Ok(());
+        };
+        let repo = &publication.repository_id;
+        let candidate = self.service.candidate_record(repo, id)?;
+        let Some(update) = &candidate.pin_update else {
+            return Ok(());
+        };
+        self.service
+            .authorize_pin_update(repo, &candidate.base, update)?;
+        let reference = if absent(observed) {
+            &candidate.base
+        } else {
+            observed
+        };
+        let pool = self.service.repositories.pool_path(repo);
+        crate::gitlinks::check_final(
+            &mut |args| self.service.git_at(&pool, args),
+            reference,
+            &publication.candidate,
+            Some(update),
+        )
     }
     /// For a pin-update candidate, the observed target's pin at the protected
     /// path next to the expected old and delivered pins. The candidate stays.

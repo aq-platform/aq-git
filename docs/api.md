@@ -92,15 +92,11 @@ response limits.
 
 `blob` returns one regular file from a commit of the repository's retained pool: `{oid:OID,size:integer,content_base64:string}`, where `oid` is the file's blob ID, `size` its raw byte length and `content_base64` standard padded base64 of the exact stored bytes (no filters, attributes or end-of-line conversion). The path is resolved entry by entry through the commit's trees with the persistent object readers under the request deadline; it is not a pathspec, so no globbing or magic applies. `path` is `/`-separated with no leading `/` and no empty, `.` or `..` component, at most 4096 bytes; anything else is `invalid_request`. Refusals: `not_found` (no entry at that path, including a path through a file or submodule; `details.path`), `not_a_file` (the entry is a tree, a submodule gitlink or a symbolic link; `details.path`, `details.mode`), `too_large` (the file is larger than `max_bytes`; `details.size`, `details.max_bytes` and `details.oid`, no content). `max_bytes` is required; a missing or non-integer value is `invalid_request`, and a value of 0 or above 1048576 is `limit_exceeded` with `details.max_bytes` 1048576. A missing commit gives `object_unavailable`, a non-commit object `invalid_request`, and a stale binding generation is refused like any read. `blob` is not allowed inside `query.batch`, is not cached, and writes nothing. Capabilities list the operation and `limits.blob_bytes`. Examples: `protocol/v1/examples/blob.request.json` and `blob.response.json`.
 
-<<<<<<< HEAD
-Candidate IDs equal their creation operation IDs. `ready` results expose `candidate`, `clean_prefix`, `retention_handle`, Git version, profile and frozen sources. `conflicted` results expose a null candidate, zero-based `conflict_step`, retained clean prefix and bounded paths encoded as `{encoding:"hex",value}`. Conflict paths are capped at 10,000 entries and 1 MiB of encoded path data; `conflict_paths_truncated` and `conflict_path_count` disclose omissions and the number observed. A conflict is an operation result, and cannot be published. New source order or repair requires a new operation ID. The `no_attributes_v1` checkout profile refuses checkout/merge attributes and unsupported checkout features rather than changing their semantics. Direct gitlinks whose committed `.gitmodules` declarations are valid (see `submodules`) are kept as inert metadata: a workspace checkout leaves them unpopulated, and every write path protects them (see "Protected gitlinks"). Gitlinks without matching declarations are refused with `invalid_submodules`; `workspace.snapshot` and child retention (`repo.retain_commit`) still refuse all gitlinks. `.gitattributes` files containing only comments and built-in `whitespace=` diagnostic flags are preserved byte-for-byte; capability `metadata_attributes: ["whitespace_diagnostics_v1"]` advertises this metadata-only support. Filters/LFS, text/EOL conversion, encodings, custom diff/merge drivers and attribute macros remain refused. Attribute metadata is bounded to 32 regular files of 64 KiB each per tree.
-=======
 `lfs.inventory` inspects one committed tree in the repository's pool using Git's effective attributes (`git check-attr --source=<commit> --stdin -z -a` over regular file paths, supporting root and nested `.gitattributes`, negation, and spaces) and the official Git LFS parser (`pointer --check --strict --stdin`) without smudging, hooks, repository-selected commands, global attributes, or `.lfsconfig` endpoint overrides. Result: `{repository_id,binding_generation,commit:OID,tree:OID,entries:[{path:{encoding,value},mode,blob_oid:OID,sha256,size}],objects:[{sha256,size}],totals:{entries,unique_objects,unique_bytes}}`. Entries are sorted deterministically by raw path bytes; `objects` deduplicates by SHA-256 and `totals.unique_bytes` sums distinct object byte lengths. History and diff operations (`diff`, `diff.patch`, `diff.patch.paths`, `blob`) continue to operate on pointer bytes. Distinct actionable refusals: `invalid_path` (malformed or traversal path in tree), `lfs_pointer_invalid` (empty, oversized, non-UTF-8, CRLF, out-of-order, or otherwise noncanonical tracked pointer), `lfs_pointer_inconsistent` (same SHA-256 declaring conflicting sizes), and `unsupported_feature` (arbitrary filters, external diff/merge drivers, macros, `.lfsconfig` endpoint overrides, or explicit `feature_profile: "no_attributes_v1"`). `repo.register` and `repo.binding-update` accept `feature_profile: null | "no_attributes_v1" | "lfs_v1"`. Capabilities advertise `lfs.inventory`, `git.metadata_attributes: ["whitespace_diagnostics_v1","lfs_pointers_v1"]`, `git.feature_profiles: ["no_attributes_v1","lfs_v1"]`, `git.lfs: {pointer_discovery:true,smudge:false,fetch:false,push:false}`, and `limits.lfs_inventory_bytes` / `limits.lfs_pointer_bytes`. Examples: `protocol/v1/examples/lfs-inventory.request.json`, `lfs-inventory.response.json`, `repo-register-lfs.request.json`, and `protocol/v1/examples/errors/lfs-*.json`.
 
 The administrator selects the official client with `--git-lfs-executable /absolute/path/to/git-lfs`; library callers use `GitRunner::with_lfs_executable`. The default is `git-lfs` beside the selected Git executable. Pointer validation runs from `/` with a scrubbed environment and the existing child, memory, I/O and request deadline limits. Repository config cannot select this executable. Missing or replaced clients return `unsupported_feature` with reason `lfs_client_unavailable`; ordinary repositories do not require Git LFS. Textual size-zero pointers are noncanonical according to the official parser. This inventory profile requires explicit nonempty v1 pointer blobs.
 
-Candidate IDs equal their creation operation IDs. `ready` results expose `candidate`, `clean_prefix`, `retention_handle`, Git version, profile and frozen sources. `conflicted` results expose a null candidate, zero-based `conflict_step`, retained clean prefix and bounded paths encoded as `{encoding:"hex",value}`. Conflict paths are capped at 10,000 entries and 1 MiB of encoded path data; `conflict_paths_truncated` and `conflict_path_count` disclose omissions and the number observed. A conflict is an operation result, and cannot be published. New source order or repair requires a new operation ID. The `no_attributes_v1` checkout profile refuses checkout/merge attributes, gitlinks and unsupported checkout features rather than changing their semantics. `.gitattributes` files containing only comments, built-in `whitespace=` diagnostic flags, and (unless `feature_profile` is explicitly `"no_attributes_v1"`) canonical LFS attribute rules (`filter=lfs`, `diff=lfs`, `merge=lfs`, `-text`, `!text`, `text`, and filter/diff/merge negation) are preserved byte-for-byte without running clean/smudge filters; capabilities advertise `metadata_attributes: ["whitespace_diagnostics_v1","lfs_pointers_v1"]`. Arbitrary filters, `text=auto`, `eol=`, encodings, custom diff/merge drivers, `.lfsconfig`, and attribute macros remain refused. Attribute metadata is bounded to 32 regular files of 64 KiB each per tree.
->>>>>>> refs/remotes/central/main
+Candidate IDs equal their creation operation IDs. `ready` results expose `candidate`, `clean_prefix`, `retention_handle`, Git version, profile and frozen sources. `conflicted` results expose a null candidate, zero-based `conflict_step`, retained clean prefix and bounded paths encoded as `{encoding:"hex",value}`. Conflict paths are capped at 10,000 entries and 1 MiB of encoded path data; `conflict_paths_truncated` and `conflict_path_count` disclose omissions and the number observed. A conflict is an operation result, and cannot be published. New source order or repair requires a new operation ID. Parent workspaces leave direct gitlinks unpopulated and validate them against committed `.gitmodules` declarations. Write paths enforce the [gitlink protection rules](#protected-gitlinks-gitgitlink_protection--authorized_pin_update_v1). Gitlinks without matching declarations fail with `invalid_submodules`. `workspace.snapshot` and child retention (`repo.retain_commit`) refuse gitlinks. `.gitattributes` files containing only comments, built-in `whitespace=` diagnostic flags, and (unless `feature_profile` is explicitly `"no_attributes_v1"`) canonical LFS attribute rules (`filter=lfs`, `diff=lfs`, `merge=lfs`, `-text`, `!text`, `text`, and filter/diff/merge negation) are preserved byte-for-byte without running clean/smudge filters; capabilities advertise `metadata_attributes: ["whitespace_diagnostics_v1","lfs_pointers_v1"]`. Arbitrary filters, `text=auto`, `eol=`, encodings, custom diff/merge drivers, `.lfsconfig`, and attribute macros remain refused. Attribute metadata is bounded to 32 regular files of 64 KiB each per tree.
 
 Publication outcomes are `applied`, `already_present`, `rejected`, and an `operation_indeterminate` error for unknown dispatched outcomes. Only parsed successful target-update output creates `applied`. Up-to-date or containment observations produce `already_present`, with a timestamp and no causation claim. Missing acknowledgement blocks the target, retains the candidate, and never causes automatic re-push. Reconciliation observes current presence; an unchanged old target preserves uncertainty. Audited resolution preserves historical ambiguity and permits a separately identified later operation.
 
@@ -248,10 +244,9 @@ Two rules apply. First, every new commit must keep the link state of one of its
 parents; a new root commit carries none. Commits are inspected parents first, so
 an intermediate tamper is refused, and reported, even when a later commit
 reverts it. A merge with main may take main's link state. Second, the final tree
-must keep the link state of the authorized base. The history rule applies
-whenever the tip or the base has `.gitmodules`; at most 10,000 new commits are
-inspected per ref (`limit_exceeded` beyond that). A plain repository gets only
-the final comparison. Enforcement points:
+must keep the link state of the authorized base. The history rule also catches
+gitlinks added and removed between two trees with no submodules. At most 10,000
+new commits are inspected per ref (`limit_exceeded` beyond that). Enforcement points:
 
 | Path | Authorized base | Refusal |
 |---|---|---|
@@ -260,7 +255,8 @@ the final comparison. Enforcement points:
 | `artifact.import` | manifest base | no import receipt |
 | `candidate.create` sources | every source commit not in the base | no candidate record |
 | `candidate.create` result (merge-time drift) | candidate base | operation fails; the retained clean prefix remains inspectable |
-| `publish` of a candidate | exact `expected_old` (candidate base for creation or `replace`) | no publication record, no push |
+| `publish` of an ordinary candidate | exact `expected_old` (candidate base for creation or `replace`) | no publication record, no push |
+| `publish` of a pin-update candidate | exact observed head under the lease (candidate base for creation) | no push |
 | `publish` of a `source_ref` task branch | exact `expected_old`, else local main | no publication record, no push |
 
 `candidate.create` accepts one trusted exception as `pin_update`:
@@ -299,8 +295,9 @@ exactly once. If the receipt was released meanwhile, the replay is refused. The
 candidate result echoes `pin_update`; the final candidate must differ from the
 base by exactly that one transition.
 
-`publish` re-proves the receipt and compares the candidate with the exact
-`expected_old`. A target whose pin is no longer `old_oid` returns `pin_conflict`.
+Before dispatch, `publish` re-proves the receipt and compares the candidate with
+the observed head under the exact `expected_old` lease. A target whose pin is no
+longer `old_oid` returns `pin_conflict`.
 When the remote target moved, the `target_moved` rejection carries
 `expected_old`, and for a pin-update candidate also `divergent_pin`:
 `{path, expected_old, observed, delivered}`. The candidate and both child
@@ -308,8 +305,9 @@ receipts (original A and delivered C) stay retained. Uncertain dispatch follows
 the normal `operation.reconcile` rules and is never re-pushed. The child
 repository is never pushed or republished by these operations.
 
-Runnable wire fixtures: `candidate-create-pin-update.request.json` and
-`.response.json` (scoped change), `errors/pin_update_denied.json` (denial),
+Runnable wire fixtures include `candidate-create-pin-update.request.json` and
+`.response.json` (scoped change), `candidate-create-pin-update-untrusted.request.json`
+and `errors/pin_update_denied.json` (denial),
 `errors/pin_conflict.json` and `publish-pin-update-target-moved.response.json`
 (stale comparison), `operation-reconcile-pin-update.response.json`
 (reconciliation) and `errors/gitlink_protected.json`. The core

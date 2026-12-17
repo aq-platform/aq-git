@@ -304,6 +304,79 @@ fn gitlinks_ordinary_parent_edits_keep_link_entries_on_every_path() {
 }
 
 #[test]
+fn gitlinks_bundle_import_checks_history_before_installing_transfer() {
+    let f = Links::new();
+    let receiver = crate::service_fixture::open(f.temp.path().join("receiver")).unwrap();
+    success(receiver.execute(request(
+        &f.parent,
+        "repo.register",
+        json!({"identity":"parent","mode":"worker"}),
+    )));
+    let transfer = |tip: &str| {
+        let (_, source_handle) = f.source(tip);
+        let exported = success(f.service.execute(request(
+            &f.parent,
+            "artifact.export",
+            json!({"source":oid(tip),"base":oid(&f.p0),"retention_handle":source_handle,"confirmed_prerequisites":[]}),
+        )));
+        let handle = exported["artifact_handle"].as_str().unwrap();
+        let staged = receiver
+            .root
+            .create_dir(format!("artifacts/incoming/{handle}"))
+            .unwrap();
+        let source = f.service.root.path().join("artifacts").join(handle);
+        for file in ["manifest.json", "objects.bundle"] {
+            std::fs::copy(source.join(file), staged.join(file)).unwrap();
+        }
+        receiver.execute(request(
+            &f.parent,
+            "artifact.import",
+            json!({"artifact_handle":handle}),
+        ))
+    };
+    f.branch("bundle", &f.p0);
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 4096\n",
+        "a2".repeat(32)
+    );
+    f.edit(
+        ".gitattributes",
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    f.edit("notes.bin", &pointer);
+    let ordinary = f.commit("ordinary edit");
+    let receipt = success(transfer(&ordinary));
+    assert_eq!(receipt["source"], oid(&ordinary));
+    let pool = receiver.repositories.pool_path(&f.parent);
+    assert_eq!(pin_at(&pool, &ordinary), f.a);
+    assert_eq!(
+        git(&pool, &["rev-parse", &format!("{ordinary}:.gitmodules")]),
+        f.modules
+    );
+    assert_eq!(
+        git(&pool, &["show", &format!("{ordinary}:notes.bin")]),
+        pointer.trim_end()
+    );
+
+    f.set_pin(PATH, &f.b);
+    let forged = f.commit("forged pin");
+    f.set_pin(PATH, &f.a);
+    let tip = f.commit("revert pin");
+    let denied = error(transfer(&tip));
+    assert_eq!(denied.code, "gitlink_protected");
+    assert_eq!(denied.details["commit"], oid(&forged));
+    assert_eq!(denied.details["reason"], "pin_moved");
+    assert!(
+        !Command::new(crate::test_git::executable())
+            .current_dir(&pool)
+            .args(["cat-file", "-e", &tip])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
 fn gitlinks_forged_tamper_revert_metadata_and_merge_drift_are_refused() {
     let f = Links::new();
     type Build<'a> = Box<dyn Fn() -> String + 'a>;
@@ -468,7 +541,11 @@ fn gitlinks_authorized_pin_update_applies_once_and_forgeries_cannot_advance() {
     );
 
     // An identical-looking receipt that the service never issued.
-    let forged = uuid::Uuid::new_v4().to_string();
+    let untrusted = example("candidate-create-pin-update-untrusted.request.json");
+    let forged = untrusted["params"]["pin_update"]["delivery_receipt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let child_pool = f.service.repositories.pool_path(&f.child);
     git(
         &child_pool,
@@ -615,6 +692,20 @@ fn gitlinks_stale_main_reports_both_pins_and_reconciles_uncertain_delivery() {
     expected["divergent_pin"]["delivered"] = oid(&f.c);
     assert_eq!(moved, expected);
     assert_eq!(f.remote_main(), p1);
+
+    // A matching replacement lease does not authorize replacing B with C.
+    let replacement_ref = "refs/heads/aq/replacement";
+    git(&f.remote, &["update-ref", replacement_ref, &p1]);
+    let replacement = error(f.service.execute(request(
+        &f.parent,
+        "publish",
+        json!({"candidate_id":created["candidate_id"],"target":replacement_ref,"update":"replace","expected_old":oid(&p1)}),
+    )));
+    assert_eq!(replacement.code, "pin_conflict");
+    assert_eq!(replacement.details["expected_old"], oid(&f.a));
+    assert_eq!(replacement.details["actual"], oid(&f.b));
+    assert_eq!(git(&f.remote, &["rev-parse", replacement_ref]), p1);
+
     // The candidate work is preserved for a later attempt.
     let mut show = request(
         &f.parent,
@@ -675,8 +766,23 @@ fn gitlinks_stale_main_reports_both_pins_and_reconciles_uncertain_delivery() {
 
 #[test]
 fn gitlinks_interrupted_pin_update_replays_once_and_rechecks_authority() {
-    let f = Links::new();
+    let mut f = Links::new();
     let pool = f.pool();
+    let child = f.child.clone();
+    let original = success(f.service.execute(request(
+        &child,
+        aq_git_protocol::REPO_RETAIN_COMMIT,
+        json!({"repository_identity":"child","commit":oid(&f.a),"ref":"refs/heads/main"}),
+    )));
+    let checkout = |service: &RepositoryService, commit: &Value, bytes: &str| {
+        let workspace =
+            success(service.execute(request(&child, "workspace.create", json!({"base":commit}))));
+        let path = Path::new(workspace["path"].as_str().unwrap());
+        assert_eq!(oid(&git(path, &["rev-parse", "HEAD"])), *commit);
+        assert_eq!(std::fs::read_to_string(path.join("file")).unwrap(), bytes);
+    };
+    assert_eq!(original["commit"], oid(&pin_at(&pool, &f.p0)));
+    checkout(&f.service, &original["commit"], "A bytes\n");
     // Fail the durable write that records the proven delivery, before the
     // trusted index update; the operation stays pending for exact replay.
     let interrupt = |request: &Request| {
@@ -722,10 +828,17 @@ fn gitlinks_interrupted_pin_update_replays_once_and_rechecks_authority() {
         operation_id: Some(id.clone()),
         ..template.clone()
     };
+    drop(f.service);
+    f.service = crate::service_fixture::open(f.temp.path().join("state")).unwrap();
     let created = success(f.service.execute(replay.clone()));
     let candidate = created["candidate"]["hex"].as_str().unwrap().to_owned();
     assert_eq!(git(&pool, &["rev-parse", &pin_ref]), candidate);
     assert_eq!(pin_at(&pool, &candidate), f.c);
+    checkout(
+        &f.service,
+        &created["pin_update"]["delivered_oid"],
+        "C bytes\n",
+    );
     assert_eq!(git(&pool, &["rev-parse", &format!("{candidate}^")]), f.p0);
     assert_eq!(success(f.service.execute(replay)), created);
     // The child repository is never republished: its remote is unchanged.

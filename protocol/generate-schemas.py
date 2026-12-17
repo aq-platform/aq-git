@@ -75,6 +75,11 @@ add('repo.cache-evict',obj({'expected_storage_generation':uint(1),'reconstructib
 add('maintenance',obj({'kind':{'enum':['indexes','repack',None]}}))
 clear={'expected_incarnation':ref('uuid'),'reason':TEXT,'evidence':evidence,'old_environment_stopped':{'const':True}}
 add('recovery.clear-fence',obj(clear,clear))
+add('repo.retain_commit',{
+    'type':'object','additionalProperties':False,'required':['repository_identity','commit'],
+    'properties':{'repository_identity':TEXT,'commit':{'$ref':'request.schema.json#/$defs/object_id'},'ref':{'type':'string','pattern':'^refs/heads/'},'retention_handle':{'type':'string','format':'uuid'}},
+    'oneOf':[{'required':[source],'not':{'required':[other]}} for source,other in [('ref','retention_handle'),('retention_handle','ref')]],
+})
 operations={'$schema':'https://json-schema.org/draft/2020-12/schema','title':'aq-git v1 operation parameters','$defs':defs}
 (ROOT/'operations.schema.json').write_text(json.dumps(operations,indent=2)+'\n')
 def write_request_schema():
@@ -98,10 +103,11 @@ params.update({'repo.register':{'binding':{'identity':'fixture','mode':'worker',
 params['submodules']={'commit':oid}
 params['workspace.snapshot']={'workspace_id':handle,'expected_generation':1,'expected_head':oid,'quiescent':True}
 params['lfs.inventory']={'commit':oid}
+params['repo.retain_commit']={'repository_identity':'child-project','commit':oid,'ref':'refs/heads/main'}
 paths=['hello','unchanged']
 selection_sha256=hashlib.sha256(b''.join(path.encode() + bytes(1) for path in sorted(paths))).hexdigest()
 params['diff.patch.paths']=dict(params['diff.patch'],paths=paths,selection_sha256=selection_sha256)
-mutations={'repo.register','repo.binding-update','repo.sync','repo.retain_ref','ref.delete','repo.cache-evict','workspace.create','workspace.checkpoint','workspace.retire','workspace.snapshot','artifact.export','artifact.import','candidate.create','publish','operation.reconcile','operation.resolve','retention.release','maintenance','recovery.clear-fence'}
+mutations={'repo.register','repo.binding-update','repo.sync','repo.retain_ref','repo.retain_commit','ref.delete','repo.cache-evict','workspace.create','workspace.checkpoint','workspace.retire','workspace.snapshot','artifact.export','artifact.import','candidate.create','publish','operation.reconcile','operation.resolve','retention.release','maintenance','recovery.clear-fence'}
 rootops={'capabilities','service.metrics','doctor','recovery.clear-fence'}
 def example_request(op):
     envelope = dict(protocol_version=1, request_id=op+'-example', operation=op, params=params[op])
@@ -132,12 +138,13 @@ manifest=dict(format_version=1,repository_id=uid,repository_identity='fixture',b
 candidate=dict(candidate_id=handle,state='ready',base=oid,sources=[{'oid':other,'retention_handle':handle}],merge_profile='git-ort-v1',git_version='git version 2.43.0',commit=commit,supersedes=None,candidate=other,clean_prefix=other,conflict_step=None,conflicting_paths=[],conflict_paths_truncated=False,conflict_path_count=0,retention_handle=handle)
 results={
  'submodules':dict(repository_id=uid,repository_identity='fixture',binding_generation=1,commit=oid,gitmodules_blob=other,entries=[dict(path='deps/shared',oid=other,name='shared',declaration=dict(path='deps/shared',url='../child.git'))]),
- 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1','feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':False,'push':False}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
+ 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1','gitlink_protection':'authorized_pin_update_v1','feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':False,'push':False}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
  'service.metrics':dict(git=dict(spawns=0,active=0,duration_micros=0,output_bytes=0,timeouts=0,output_limits=0),queries=dict(cache_bytes=0,cache_entries=0,object_exchanges=0)),
  'doctor':dict(state_format=1,inspected_operations=0,inspection_limit=1000,findings=[],process_incarnation=None),
  'repo.register':binding_result,'repo.show':binding_result,'repo.binding-update':dict(binding_result,binding_generation=2),
  'repo.sync':observation,'repo.observation':observation,
  'repo.retain_ref':dict(ref='refs/heads/main',head=oid,retention_handle=handle,synced_at_ms=1793318400000),
+ 'repo.retain_commit':dict(repository_id=uid,repository_identity='child-project',binding_generation=1,commit=oid,retention_handle=operation),
  'inspect':dict(oid=oid,tree=other,parents=[],author={'encoding':'utf8','value':'Fixture <fixture@example.test> 1700000000 +0000'},committer={'encoding':'utf8','value':'Fixture <fixture@example.test> 1700000000 +0000'},message={'encoding':'utf8','value':'Explicit metadata\n'}),
  'tree':dict(entries=[dict(mode='100644',type='blob',oid=other,path={'encoding':'utf8','value':'hello'})],truncated=False),
  'diff':dict(entries=[dict(status='M',path={'encoding':'utf8','value':'hello'})],truncated=False),
@@ -221,7 +228,10 @@ child='44444444-4444-4444-8444-444444444444';receipt='55555555-5555-4555-8555-55
 def hexoid(c):return {'algorithm':'sha1','hex':c*40}
 def write_example(name,value):(ROOT/'examples'/name).write_text(json.dumps(value,indent=2)+'\n')
 pin={'parent_repository_id':uid,'parent_commit':hexoid('a'),'modules_blob_oid':hexoid('b'),'path':'deps/shared','old_oid':hexoid('c'),'child_repository_id':child,'child_binding_generation':1,'delivered_oid':hexoid('d'),'delivery_receipt_id':receipt}
-write_example('candidate-create-pin-update.request.json',dict(protocol_version=1,request_id='candidate-create-pin-update-example',operation='candidate.create',repository_id=uid,operation_id=operation,expected_binding_generation=1,params=dict(base=hexoid('a'),sources=[],commit=commit,pin_update=pin)))
+pin_request=dict(protocol_version=1,request_id='candidate-create-pin-update-example',operation='candidate.create',repository_id=uid,operation_id=operation,expected_binding_generation=1,params=dict(base=hexoid('a'),sources=[],commit=commit,pin_update=pin))
+write_example('candidate-create-pin-update.request.json',pin_request)
+untrusted_receipt='66666666-6666-4666-8666-666666666666'
+write_example('candidate-create-pin-update-untrusted.request.json',dict(pin_request,request_id='candidate-create-pin-update-untrusted-example',operation_id='77777777-7777-4777-8777-777777777777',params=dict(pin_request['params'],pin_update=dict(pin,delivery_receipt_id=untrusted_receipt))))
 pinned=dict(candidate_id=operation,state='ready',base=hexoid('a'),sources=[],merge_profile='git-ort-v1',git_version='git version 2.43.0',commit=commit,supersedes=None,candidate=hexoid('e'),clean_prefix=hexoid('e'),conflict_step=None,conflicting_paths=[],conflict_paths_truncated=False,conflict_path_count=0,retention_handle=operation,pin_update=pin)
 write_example('candidate-create-pin-update.response.json',dict(protocol_version=1,request_id='candidate-create-pin-update-example',ok=True,operation_id=operation,operation_state='complete',result=pinned))
 write_example('publish-pin-update-target-moved.response.json',dict(protocol_version=1,request_id='publish-pin-update-example',ok=True,operation_id=handle,operation_state='complete',result=dict(outcome='rejected',reason='target_moved',observed_target=hexoid('f'),observed_at=at,expected_old=hexoid('a'),divergent_pin=dict(path='deps/shared',expected_old=hexoid('c'),observed=hexoid('9'),delivered=hexoid('d')))))

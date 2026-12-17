@@ -146,104 +146,47 @@ impl RepositoryService {
         Ok(output.stdout)
     }
     pub(crate) fn validate_tree_features(&self, repo: &str, commit: &str) -> Result<()> {
-<<<<<<< HEAD
-        self.validate_tree_at(&self.repositories.pool_path(repo), commit)
+        self.validate_pool_tree(repo, commit, false)
     }
-    pub(crate) fn validate_tree_at(&self, path: &Path, commit: &str) -> Result<()> {
-        validate_tree_with(&mut |args| self.git_at(path, args), commit)
-    }
-    /// Parent repository profile: direct gitlinks are metadata when every pin
-    /// matches one committed declaration. Nested child checks stay strict.
     pub(crate) fn validate_parent_tree_features(&self, repo: &str, commit: &str) -> Result<()> {
-        self.validate_parent_tree_at(&self.repositories.pool_path(repo), commit)
+        self.validate_pool_tree(repo, commit, true)
     }
-    pub(crate) fn validate_parent_tree_at(&self, path: &Path, commit: &str) -> Result<()> {
-        validate_parent_tree_with(&mut |args| self.git_at(path, args), commit)
-    }
-}
-
-/// [`validate_tree_with`] for a parent repository: gitlinks are accepted when
-/// the committed `.gitmodules` declares each of them exactly once.
-pub(crate) fn validate_parent_tree_with(
-    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
-    commit: &str,
-) -> Result<()> {
-    if validate_tree_inner(git, commit, true)? {
-        crate::repository::direct_submodules(git, commit)?;
-    }
-    Ok(())
-}
-
-/// Feature-profile check of one commit's tree (submodules, attributes metadata).
-/// `git` runs one Git command in the repository under inspection, so the same
-/// rules apply to the pool, an import quarantine and a push quarantine.
-pub(crate) fn validate_tree_with(
-    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
-    commit: &str,
-) -> Result<()> {
-    validate_tree_inner(git, commit, false).map(|_| ())
-}
-
-/// Returns whether the tree has gitlinks (only possible with `allow_gitlinks`).
-fn validate_tree_inner(
-    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
-    commit: &str,
-    allow_gitlinks: bool,
-) -> Result<bool> {
-    let entries = git(vec!["ls-tree".into(), "-rz".into(), commit.into()])?;
-    let mut attribute_files = 0;
-    let mut gitlinks = false;
-    for entry in entries.split(|x| *x == 0).filter(|x| !x.is_empty()) {
-        if entry.starts_with(b"160000 ") {
-            if !allow_gitlinks {
-                return Err(Error::new(
-                    "unsupported_feature",
-                    "submodules are not supported",
-                ));
-            }
-            gitlinks = true;
-            continue;
-        }
-        let Some(tab) = entry.iter().position(|x| *x == b'\t') else {
-            return Err(Error::new("git_failed", "malformed tree output"));
-=======
+    fn validate_pool_tree(&self, repo: &str, commit: &str, allow_gitlinks: bool) -> Result<()> {
         let allow_lfs = self.repositories.binding_unfenced(repo)?.allow_lfs();
         let pool = self.repositories.pool_path(repo);
         let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(&pool, args, stdin);
         let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
             self.repositories.read_blob(repo, oid, limit)
->>>>>>> refs/remotes/central/main
         };
         crate::lfs::inspect_tree(
             &pool,
             commit,
             allow_lfs,
+            allow_gitlinks,
             &self.repositories.runner,
             &mut git_run,
             &mut read_blob,
         )?;
         Ok(())
     }
-<<<<<<< HEAD
-    Ok(gitlinks)
-}
-
-fn validate_attribute_file(
-    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
-    header: &[u8],
-    attribute_files: usize,
-) -> Result<()> {
-    let header = std::str::from_utf8(header)
-        .map_err(|_| Error::new("git_failed", "malformed tree entry"))?;
-    let fields: Vec<_> = header.split_ascii_whitespace().collect();
-    let blob = matches!(fields.as_slice(), ["100644" | "100755", "blob", _]);
-    if attribute_files > 32 || !blob {
-        return Err(Error::new(
-            "unsupported_feature",
-            "unsupported attributes metadata",
-        ));
-=======
     pub(crate) fn validate_tree_at(&self, repo: &str, path: &Path, commit: &str) -> Result<()> {
+        self.validate_local_tree(repo, path, commit, false)
+    }
+    pub(crate) fn validate_parent_tree_at(
+        &self,
+        repo: &str,
+        path: &Path,
+        commit: &str,
+    ) -> Result<()> {
+        self.validate_local_tree(repo, path, commit, true)
+    }
+    fn validate_local_tree(
+        &self,
+        repo: &str,
+        path: &Path,
+        commit: &str,
+        allow_gitlinks: bool,
+    ) -> Result<()> {
         let allow_lfs = self.repositories.binding_unfenced(repo)?.allow_lfs();
         let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(path, args, stdin);
         let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
@@ -264,12 +207,12 @@ fn validate_attribute_file(
             path,
             commit,
             allow_lfs,
+            allow_gitlinks,
             &self.repositories.runner,
             &mut git_run,
             &mut read_blob,
         )?;
         Ok(())
->>>>>>> refs/remotes/central/main
     }
 }
 

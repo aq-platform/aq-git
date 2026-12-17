@@ -289,6 +289,7 @@ impl RepositoryManager {
             &pool,
             &commit,
             true,
+            false,
             &self.runner,
             &mut git_run,
             &mut read_blob,

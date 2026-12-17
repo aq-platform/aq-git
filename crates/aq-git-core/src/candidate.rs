@@ -308,7 +308,6 @@ impl CandidateBuild<'_> {
                 ));
             }
             self.service.commit_exists(repo, oid)?;
-            self.service.validate_parent_tree_features(repo, oid)?;
             // Every new source commit keeps a parent's pins and metadata.
             crate::gitlinks::protect(
                 &mut |args| self.service.git_at(&pool, args),
@@ -316,6 +315,7 @@ impl CandidateBuild<'_> {
                 &[],
                 &[base.to_owned()],
             )?;
+            self.service.validate_parent_tree_features(repo, oid)?;
             refs.push(RetentionRef {
                 name: format!("refs/aq-git/candidates/{cid}/inputs/{index}"),
                 oid: oid.into(),
@@ -526,6 +526,12 @@ impl CandidateBuild<'_> {
             self.merge_diverged(path, candidate, source)?
         };
         if let Some(next) = next {
+            crate::gitlinks::check_final(
+                &mut |args| self.service.git_at(path, args),
+                &candidate.base,
+                &next,
+                None,
+            )?;
             let reference = RetentionRef {
                 name: format!("refs/aq-git/candidates/{cid}/prefix/{index}"),
                 oid: next.clone(),
@@ -586,7 +592,8 @@ impl CandidateBuild<'_> {
                     operation: cid,
                 },
             )?;
-            self.service.validate_tree_features(self.repo, &merged)?;
+            self.service
+                .validate_parent_tree_features(self.repo, &merged)?;
             Ok(Some(merged))
         } else {
             let (paths, truncated, count) = bounded_conflict_paths(fields);

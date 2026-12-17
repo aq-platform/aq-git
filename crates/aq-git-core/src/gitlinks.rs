@@ -96,6 +96,7 @@ pub(crate) fn link_changes(git: &mut Git, from: &str, to: &str) -> Result<Vec<Li
     let raw = git(vec![
         "diff-tree".into(),
         "-r".into(),
+        "-t".into(),
         "-z".into(),
         "--raw".into(),
         "--no-abbrev".into(),
@@ -129,21 +130,6 @@ pub(crate) fn link_changes(git: &mut Git, from: &str, to: &str) -> Result<Vec<Li
         }
     }
     Ok(changes)
-}
-
-/// Whether `commit` has a root `.gitmodules` entry of any type.
-pub(crate) fn has_metadata(git: &mut Git, commit: &str) -> Result<bool> {
-    let raw = git(vec![
-        "ls-tree".into(),
-        "-z".into(),
-        "--full-tree".into(),
-        commit.into(),
-        "--".into(),
-        METADATA.into(),
-    ])?;
-    Ok(raw
-        .split(|b| *b == 0)
-        .any(|entry| entry.ends_with(b"\t.gitmodules")))
 }
 
 /// The exact `(mode, oid)` entry at literal `path` of `commit`, if any.
@@ -230,9 +216,9 @@ pub(crate) fn check_history(git: &mut Git, tip: &str, exclude: &[String]) -> Res
 
 /// Ordinary protection of an incoming `tip`. The final link state must equal
 /// one of `references` (the first is reported on refusal; none skips the final
-/// comparison). New history relative to `exclude` is inspected commit by commit
-/// whenever the tip or an exclusion carries `.gitmodules`; a plain repository
-/// keeps its existing behaviour apart from the final comparison.
+/// comparison). Inspect all new history relative to `exclude`, including when
+/// both endpoints have no links or `.gitmodules` and a commit could add and
+/// later remove them.
 pub(crate) fn protect(
     git: &mut Git,
     tip: &str,
@@ -255,17 +241,7 @@ pub(crate) fn protect(
             return Err(error);
         }
     }
-    let mut parent = has_metadata(git, tip)?;
-    for reference in exclude {
-        if parent {
-            break;
-        }
-        parent = has_metadata(git, reference)?;
-    }
-    if parent {
-        check_history(git, tip, exclude)?;
-    }
-    Ok(())
+    check_history(git, tip, exclude)
 }
 
 /// Final candidate comparison: identical link state, or exactly the authorized

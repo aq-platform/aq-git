@@ -473,6 +473,18 @@ fn pin_commit(dir: &Path, pin: &str, message: &str) -> String {
 fn pushes_keep_committed_submodule_pins_and_forged_or_reverted_pins_are_refused() {
     let mut f = Fixture::new();
     let (a, b, c) = ("a1".repeat(20), "b2".repeat(20), "c3".repeat(20));
+    let task = "HEAD:refs/heads/aq/task-1";
+    let plain_grant = f.grant();
+    let plain = f.clone_main("plain", &plain_grant);
+    let added = pin_commit(&plain, &b, "add an undeclared pin");
+    git(&plain, &["rm", "--cached", "deps/shared"]);
+    git(&plain, &["commit", "-m", "remove the pin"]);
+    let message = f.rejected(&plain, &plain_grant, &["push", "origin", task]);
+    assert!(
+        message.contains(&added) && message.contains("pin_added"),
+        "{message}"
+    );
+    assert!(f.pool_ref("refs/heads/aq/task-1").is_none());
     // Parent main pins deps/shared to child A in committed .gitmodules.
     std::fs::write(
         f.source.join(".gitmodules"),
@@ -488,7 +500,6 @@ fn pushes_keep_committed_submodule_pins_and_forged_or_reverted_pins_are_refused(
     f.sync();
     f.base = parent.clone();
     let grant = f.grant();
-    let task = "HEAD:refs/heads/aq/task-1";
     let work = f.clone_main("work", &grant);
     // Ordinary edits keep the exact link entries and metadata.
     let ordinary = f.commit(&work, "result.txt", "work\n");
