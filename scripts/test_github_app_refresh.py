@@ -97,6 +97,18 @@ class RefreshTest(unittest.TestCase):
             input=f"{header}.{claims}".encode(), stdout=subprocess.DEVNULL, check=True,
         )
 
+    def test_private_probe_requests_and_validates_contents_read_only(self):
+        request = refresh.installation_token_request(self.installation, refresh.GRAPH, contents="read")
+        self.assertEqual(json.loads(request.data), {
+            "repository_ids": [1440134880], "permissions": {"contents": "read"},
+        })
+        grant = self.grant("synthetic-probe")
+        with self.assertRaises(refresh.RefreshError):
+            refresh.validate_grant(json.dumps(grant), refresh.GRAPH, contents="read")
+        grant["permissions"]["contents"] = "read"
+        token, _ = refresh.validate_grant(json.dumps(grant), refresh.GRAPH, contents="read")
+        self.assertEqual(token, "synthetic-probe")
+
     def test_failed_grants_and_http_errors_preserve_the_previous_token(self):
         self.run_refresh(self.grant("synthetic-current"))
         invalid = self.grant("synthetic-sensitive-response")

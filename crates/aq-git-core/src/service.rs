@@ -4,7 +4,7 @@ use crate::{
     repository::RepositoryManager,
     state::{OperationStatus, StateRoot},
 };
-use aq_git_protocol::{REPO_RETAIN_REF, Request, Response};
+use aq_git_protocol::{LFS_FETCH, LFS_PROBE, LFS_READ, REPO_RETAIN_REF, Request, Response};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -15,7 +15,7 @@ use std::{
 pub struct RepositoryService {
     pub root: Arc<StateRoot>,
     pub repositories: RepositoryManager,
-    diagnostics_only: bool,
+    pub(crate) diagnostics_only: bool,
     operation_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     pub(crate) mutation_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
 }
@@ -88,11 +88,13 @@ impl RepositoryService {
         entries.insert(key.to_string(), Arc::downgrade(&lock));
         lock
     }
-    fn request_budget_ms(request: &Request) -> u64 {
+    pub(crate) fn request_budget_ms(request: &Request) -> u64 {
         let default_ms = match request.operation.as_str() {
             "repo.sync"
             | aq_git_protocol::REPO_RETAIN_REF
             | aq_git_protocol::REPO_RETAIN_COMMIT
+            | LFS_FETCH
+            | LFS_READ
             | "artifact.export"
             | "artifact.import"
             | "publish"
@@ -185,6 +187,9 @@ impl RepositoryService {
             .operation_id
             .as_deref()
             .ok_or_else(|| Error::new("invalid_request", "operation_id required"))?;
+        if r.operation == LFS_FETCH {
+            Self::validate_lfs_fetch(&r.params)?;
+        }
         let lock = Self::lock(&self.operation_locks, id);
         let _operation_guard = crate::git::lock_with_deadline(&lock)?;
         // Canonical terminal replay precedes every current-admission fence.
@@ -194,6 +199,7 @@ impl RepositoryService {
             let record = self.root.begin_operation(id, &payload)?;
             *replayed = record.status != OperationStatus::Pending;
             match record.status {
+                OperationStatus::Complete if r.operation == LFS_FETCH => {}
                 OperationStatus::Complete => return Ok(record.result.unwrap_or(Value::Null)),
                 OperationStatus::Failed => {
                     return Err(serde_json::from_value(record.error.unwrap_or(Value::Null))?);
@@ -237,7 +243,9 @@ impl RepositoryService {
             .then(|| self.repositories.heavy_budget.acquire())
             .transpose()?;
         let answer = self.dispatch(r);
-        self.finish_mutation(id, &answer)?;
+        if !*replayed {
+            self.finish_mutation(id, &answer)?;
+        }
         answer
     }
     fn finish_mutation(&self, id: &str, answer: &Result<Value>) -> Result<()> {
@@ -252,7 +260,16 @@ impl RepositoryService {
             }
             Err(error) => {
                 // Interrupted durable mutations remain pending for exact replay/reconciliation.
-                if terminal_mutation_error(error) {
+                if terminal_mutation_error(error)
+                    && !matches!(
+                        error.code.as_str(),
+                        "lfs_credentials_unavailable"
+                            | "lfs_grant_revoked"
+                            | "lfs_remote_denied"
+                            | "lfs_object_unavailable"
+                            | "lfs_object_corrupt"
+                    )
+                {
                     self.root.fail_operation(
                         id,
                         current.generation,
@@ -264,7 +281,13 @@ impl RepositoryService {
         Ok(())
     }
     fn dispatch(&self, r: &Request) -> Result<Value> {
-        if ["capabilities", "service.metrics", "service.health"].contains(&r.operation.as_str())
+        if [
+            "capabilities",
+            "service.metrics",
+            "service.health",
+            LFS_PROBE,
+        ]
+        .contains(&r.operation.as_str())
             && !r.params.as_object().is_some_and(|p| p.is_empty())
         {
             return Err(Error::new(
@@ -274,6 +297,12 @@ impl RepositoryService {
         }
         match r.operation.as_str() {
             "capabilities" => Ok(self.capabilities()),
+            LFS_PROBE => self.repositories.runner.probe_lfs_clients(),
+            LFS_FETCH => self.fetch_lfs(r),
+            LFS_READ => Err(Error::new(
+                "unsupported_feature",
+                "Use the central streaming transport for Git LFS reads",
+            )),
             "service.health" => Ok(self.health()),
             "service.metrics" => Ok(
                 json!({"queries":self.repositories.query_metrics(),"git":self.repositories.runner.metrics(),
@@ -359,6 +388,9 @@ impl RepositoryService {
             };
         let mut operations = vec![
             "capabilities",
+            LFS_PROBE,
+            LFS_FETCH,
+            LFS_READ,
             "operation.show",
             "service.metrics",
             "service.health",
@@ -382,8 +414,8 @@ impl RepositoryService {
                 "lfs_inventory_bytes":crate::repository::LFS_INVENTORY_MAX_BYTES,"lfs_pointer_bytes":crate::lfs::LFS_POINTER_MAX_BYTES,
                 "attribute_files_per_tree":crate::lfs::MAX_ATTRIBUTE_FILES,"attribute_file_bytes":crate::lfs::MAX_ATTRIBUTE_FILE_BYTES,
                 "artifact":self.artifact_limits().map(|v|serde_json::to_value(v).unwrap_or(Value::Null)).unwrap_or_else(|e|json!({"configuration_error":e.code}))},
-            "git":{"object_formats":["sha1"],"persistent_object_readers":true,"checkout_profile":"no_attributes_v1","metadata_attributes":["whitespace_diagnostics_v1","lfs_pointers_v1"],"feature_profiles":["no_attributes_v1","lfs_v1"],"lfs":{"pointer_discovery":true,"smudge":false,"fetch":false,"push":false},"checkpoint_author":true,"direct_submodules":"committed_declarations_v1","gitlink_protection":"authorized_pin_update_v1","historical_child_retention":"authorized_commit_v1","credential_profiles":true,"credential_profile_labels":credential_profile_labels,"credential_profile_config":credential_profile_config,"verification":git_verification,"process_limits":self.repositories.runner.limits(),
-                "unsupported_features":["shallow","partial","submodules","lfs_transfer","attributes","signing","pruning"]},
+            "git":{"object_formats":["sha1"],"persistent_object_readers":true,"checkout_profile":"no_attributes_v1","metadata_attributes":["whitespace_diagnostics_v1","lfs_pointers_v1"],"feature_profiles":["no_attributes_v1","lfs_v1"],"lfs":{"pointer_discovery":true,"smudge":false,"fetch":true,"read":"verified_raw_v1","push":false},"checkpoint_author":true,"direct_submodules":"committed_declarations_v1","gitlink_protection":"authorized_pin_update_v1","historical_child_retention":"authorized_commit_v1","credential_profiles":true,"credential_profile_labels":credential_profile_labels,"credential_profile_config":credential_profile_config,"verification":git_verification,"process_limits":self.repositories.runner.limits(),
+                "unsupported_features":["shallow","partial","submodules","lfs_push","attributes","signing","pruning"]},
             "publication":{"target_prefixes":true,"update_modes":["fast_forward","replace"],"ref_delete":true,"rejection_classes":crate::publication::rejection::RejectionClass::ALL},
             "capability_tokens":[crate::publication::rejection::CLASSIFICATION_CAPABILITY],
             "direct_only_operations":["recovery.clear-fence"],"performance_acceptance":"not_certified"})

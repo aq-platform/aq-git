@@ -18,6 +18,9 @@ pub const REPO_RETAIN_COMMIT: &str = "repo.retain_commit";
 pub const DIFF_PATCH_PATHS: &str = "diff.patch.paths";
 /// Per-revision Git LFS pointer discovery and unique object totals.
 pub const LFS_INVENTORY: &str = "lfs.inventory";
+pub const LFS_FETCH: &str = "lfs.fetch";
+pub const LFS_READ: &str = "lfs.read";
+pub const LFS_PROBE: &str = "lfs.probe";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -261,6 +264,7 @@ impl Request {
                 | "workspace.checkpoint"
                 | "workspace.retire"
                 | WORKSPACE_SNAPSHOT
+                | LFS_FETCH
                 | "artifact.export"
                 | "artifact.import"
                 | "candidate.create"
@@ -319,7 +323,7 @@ impl Request {
         }
         if matches!(
             self.operation.as_str(),
-            DIFF_PATCH_PATHS | "submodules" | LFS_INVENTORY
+            DIFF_PATCH_PATHS | "submodules" | LFS_INVENTORY | LFS_FETCH | LFS_READ
         ) && (self.repository_id.is_none() || self.expected_binding_generation.unwrap_or(0) == 0)
         {
             return Err(invalid(&format!(

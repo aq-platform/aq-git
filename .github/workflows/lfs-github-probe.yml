@@ -1,0 +1,47 @@
+name: Protected GitHub LFS read probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    environment: private-lfs-read
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.96.1 --profile minimal
+      - uses: ./.github/actions/setup-git-clients
+      - name: Build the protected main revision
+        run: cargo build --release --locked -p aq-git-cli
+      - name: Verify read-only access to the pinned GitHub asset
+        env:
+          AQ_GITHUB_APP_CLIENT_ID: ${{ vars.AQ_GITHUB_APP_CLIENT_ID }}
+          AQ_GITHUB_APP_INSTALLATION_ID: ${{ vars.AQ_GITHUB_APP_INSTALLATION_ID }}
+          AQ_GITHUB_REPOSITORY_ID: ${{ vars.AQ_GITHUB_REPOSITORY_ID }}
+          AQ_LFS_PROBE_APP_PRIVATE_KEY: ${{ secrets.AQ_LFS_PROBE_APP_PRIVATE_KEY }}
+        run: |
+          status=0
+          scripts/lfs-github-probe --aq-git target/release/aq-git \
+            --git "$AQ_GIT_TEST_GIT" --git-lfs "$AQ_GIT_TEST_GIT_LFS" \
+            > "$RUNNER_TEMP/lfs-github-evidence.json" || status=$?
+          cat "$RUNNER_TEMP/lfs-github-evidence.json"
+          if [ "$status" -eq 77 ]; then
+            echo '::notice::The private probe is waiting for an approved repository-scoped read grant.'
+          else
+            exit "$status"
+          fi
+      - name: Publish protected build and sanitized probe evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lfs-github-probe-${{ github.sha }}
+          path: |
+            target/release/aq-git
+            scripts/lfs-github-probe
+            deploy/github-app/refresh.py
+            ${{ runner.temp }}/lfs-github-evidence.json

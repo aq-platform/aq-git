@@ -12,7 +12,7 @@ aq-git-core = { path = "../aq-git-core" }
 serde_json.workspace = true
 serde.workspace = true
 clap.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 libc.workspace = true
 uuid.workspace = true
 [dev-dependencies]

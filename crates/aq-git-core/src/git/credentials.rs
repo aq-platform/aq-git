@@ -73,12 +73,22 @@ fn validate_permissions(meta: &std::fs::Metadata, secret: bool) -> Result<()> {
     Ok(())
 }
 fn read_file(path: &Path, secret: bool) -> Result<Vec<u8>> {
+    read_file_with_missing(path, secret, invalid)
+}
+
+fn read_file_with_missing(path: &Path, secret: bool, missing: fn() -> Error) -> Result<Vec<u8>> {
     path_text(path)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| invalid())?;
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                invalid()
+            }
+        })?;
     let meta = file.metadata().map_err(|_| invalid())?;
     validate_permissions(&meta, secret)?;
     let mut bytes = Vec::new();
@@ -136,7 +146,7 @@ pub(crate) fn load_profiles(
 pub(crate) fn labels(root: &StateRoot, external: Option<&Path>) -> Result<Vec<String>> {
     Ok(load_profiles(root, external)?.into_keys().collect())
 }
-fn https_scope(url: &str) -> Result<(&str, &str)> {
+pub(crate) fn https_scope(url: &str) -> Result<(&str, &str)> {
     let authority = url.strip_prefix("https://").ok_or_else(invalid)?;
     if authority.contains(['?', '#']) {
         return Err(invalid());
@@ -197,8 +207,13 @@ fn app_token(dir: &Path, repository: &str, remote: &str) -> Result<Vec<u8>> {
     }
     let digest = hex::encode(Sha256::digest(remote.as_bytes()));
     let file = dir.join(format!("{repository}-{digest}.json"));
-    let grant: AppGrant =
-        serde_json::from_slice(&read_file(&file, true)?).map_err(|_| invalid())?;
+    let grant: AppGrant = serde_json::from_slice(&read_file_with_missing(&file, true, || {
+        Error::new(
+            "lfs_grant_revoked",
+            "The repository-scoped GitHub App grant is absent or revoked",
+        )
+    })?)
+    .map_err(|_| invalid())?;
     if grant.repository_id != repository
         || repository.is_nil()
         || grant.remote_url != remote
@@ -215,6 +230,33 @@ impl RemoteAuth {
         external: Option<&Path>,
         binding: &Binding,
     ) -> Result<Self> {
+        Self::load_scoped(root, external, binding).map_err(|error| {
+            if error.code == "lfs_grant_revoked" {
+                invalid()
+            } else {
+                error
+            }
+        })
+    }
+
+    pub(crate) fn load_lfs(
+        root: &StateRoot,
+        external: Option<&Path>,
+        binding: &Binding,
+    ) -> Result<Self> {
+        Self::load_scoped(root, external, binding).map_err(|error| {
+            if error.code == "lfs_grant_revoked" {
+                error
+            } else {
+                Error::new(
+                    "lfs_credentials_unavailable",
+                    "Repository credentials are invalid, expired, or could not be refreshed",
+                )
+            }
+        })
+    }
+
+    fn load_scoped(root: &StateRoot, external: Option<&Path>, binding: &Binding) -> Result<Self> {
         let mut auth = Self {
             ssh_command: None,
             https_token: None,
@@ -331,6 +373,9 @@ impl RemoteAuth {
                 });
             }
         }
+    }
+    pub(crate) fn config(&self) -> &[String] {
+        &self.config
     }
     pub(crate) fn arguments(&self, args: &[String]) -> Vec<String> {
         self.config

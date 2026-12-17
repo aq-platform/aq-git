@@ -41,10 +41,21 @@ impl Runtime {
         Self::start_with_git(root, socket, None)
     }
     fn start_with_git(root: PathBuf, socket: PathBuf, git: Option<&Path>) -> Self {
+        Self::start_with_clients(root, socket, git, None)
+    }
+    fn start_with_clients(
+        root: PathBuf,
+        socket: PathBuf,
+        git: Option<&Path>,
+        lfs: Option<&Path>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_aq-git"));
         command
             .arg("--git-executable")
             .arg(git.unwrap_or_else(|| test_git::executable()));
+        if let Some(lfs) = lfs {
+            command.arg("--git-lfs-executable").arg(lfs);
+        }
         let mut child = command
             .arg("--state-dir")
             .arg(&root)
@@ -602,4 +613,137 @@ fn historical_child_bundle_restores_exact_a_over_trusted_socket() {
     let path = Path::new(checkout["path"].as_str().unwrap());
     assert_eq!(git(path, &["rev-parse", "HEAD"]), a);
     assert_eq!(std::fs::read(path.join("file")).unwrap(), b"A\n");
+}
+
+#[test]
+fn lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket() {
+    use std::{fs, io::Read};
+    let temp = tempfile::tempdir().unwrap();
+    let origin = temp.path().join("origin");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    fs::write(origin.join("hello"), "hello\n").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "base"]);
+    let base = oid(&git(&origin, &["rev-parse", "HEAD"]));
+    let mut service = Runtime::start_with_clients(
+        temp.path().join("central"),
+        temp.path().join("central.sock"),
+        None,
+        Some(test_git::git_lfs_executable()),
+    );
+    let repo = uuid::Uuid::new_v4().to_string();
+    service.call(
+        &repo,
+        "repo.register",
+        json!({
+            "identity":"custody", "mode":"central", "remote_url":origin,
+            "allow_file_transport":true, "allowed_refs":["refs/heads/main"]
+        }),
+    );
+    service.call(&repo, "repo.sync", json!({}));
+    let workspace = service.call(&repo, "workspace.create", json!({"base":base}));
+    let checkout = Path::new(workspace["path"].as_str().unwrap());
+    let asset = b"abc";
+    let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    fs::write(
+        checkout.join(".gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    fs::write(
+        checkout.join("local.bin"),
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize 3\n"),
+    )
+    .unwrap();
+    let checkpoint = service.call(&repo, "workspace.checkpoint", json!({
+        "workspace_id":workspace["workspace_id"], "expected_generation":1,
+        "expected_head":base, "quiescent":true, "mode":"all",
+        "commit":{"name":"Fixture","email":"fixture@example.test","message":"unpublished checkpoint"}
+    }));
+    assert_ne!(checkpoint["source"], base);
+    let inventory = service.call(
+        &repo,
+        "lfs.inventory",
+        json!({"commit":checkpoint["source"]}),
+    );
+    let params = json!({
+        "commit":checkpoint["source"], "inventory_sha256":inventory["inventory_sha256"],
+        "source":{"kind":"retention","retention_handle":checkpoint["retention_handle"]}
+    });
+    let mut read = json!({
+        "protocol_version":1,"request_id":"read-checkpoint","operation":"lfs.read",
+        "repository_id":repo,"expected_binding_generation":1,"params":params
+    });
+    read["params"]["sha256"] = json!(sha256);
+    let missing = exchange(&service.socket, &read);
+    assert_eq!(missing["error"]["code"], "lfs_object_unavailable");
+
+    let directory = service
+        .root
+        .join(format!("repositories/{repo}/objects.git/lfs/objects/ba/78"));
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join(sha256), asset).unwrap();
+    let receipt = service.call(&repo, "lfs.fetch", params);
+    assert_eq!(receipt["verified_bytes"], 3);
+    let mut socket = UnixStream::connect(&service.socket).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    writeln!(socket, "{read}").unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut frame = String::new();
+    reader.read_line(&mut frame).unwrap();
+    let response = aq_git_protocol::decode_response(frame.as_bytes()).unwrap();
+    let length = response.result.unwrap()["size"].as_u64().unwrap() as usize;
+    let mut served = vec![0; length];
+    reader.read_exact(&mut served).unwrap();
+    assert_eq!(served, asset);
+
+    let mut wrong = read.clone();
+    wrong["params"]["sha256"] = json!("a".repeat(64));
+    assert_eq!(
+        exchange(&service.socket, &wrong)["error"]["code"],
+        "lfs_scope_denied"
+    );
+    let worker = Runtime::start(temp.path().join("worker"), temp.path().join("worker.sock"));
+    worker.call(
+        &repo,
+        "repo.register",
+        json!({"identity":"custody","mode":"worker"}),
+    );
+    assert_eq!(
+        exchange(&worker.socket, &read)["error"]["code"],
+        "lfs_scope_denied"
+    );
+    assert!(
+        !worker
+            .root
+            .join(format!("repositories/{repo}/objects.git/lfs"))
+            .exists()
+    );
+    service.stop();
+    let input = temp.path().join("read.json");
+    fs::write(&input, read.to_string()).unwrap();
+    let output = temp.path().join("exported.bin");
+    let response = Command::new(env!("CARGO_BIN_EXE_aq-git"))
+        .arg("--state-dir")
+        .arg(&service.root)
+        .arg("--git-executable")
+        .arg(test_git::executable())
+        .arg("--git-lfs-executable")
+        .arg(test_git::git_lfs_executable())
+        .arg("--input")
+        .arg(input)
+        .arg("--lfs-output")
+        .arg(&output)
+        .args(["--json", "lfs.read"])
+        .output()
+        .unwrap();
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stdout)
+    );
+    assert_eq!(fs::read(output).unwrap(), asset);
 }

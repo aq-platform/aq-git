@@ -383,3 +383,6 @@ fn failed_repository_reads_do_not_accumulate_gates_and_active_gate_stays_shared(
 
 #[path = "repository/submodules.rs"]
 mod submodules;
+
+#[path = "repository/lfs_hydration.rs"]
+mod lfs_hydration;

@@ -232,18 +232,32 @@ pub(super) async fn serve_connection(
         let service = service.clone();
         pending.spawn(async move {
             let request_id = request.request_id.clone();
+            let transfer_deadline = std::time::Duration::from_millis(
+                request.deadline_ms.unwrap_or(300_000).min(300_000),
+            );
             let executed = tokio::task::spawn_blocking(move || {
                 // Blocking work survives cancellation of its async waiter. Keep
                 // both permits with that work until execution/encoding ends.
-                let _permit = permit;
                 // Encode and destroy the potentially large response on its
                 // allocating worker, keeping socket runtime workers available.
-                let response = service.execute_admitted(request, admitted_at);
-                (encode_frame(&response), admission)
+                let (response, file) = if request.operation == aq_git_protocol::LFS_READ {
+                    service.open_lfs_read(request, admitted_at)
+                } else {
+                    (service.execute_admitted(request, admitted_at), None)
+                };
+                let stream = file.map(|file| {
+                    let length = response
+                        .result
+                        .as_ref()
+                        .and_then(|v| v["size"].as_u64())
+                        .expect("verified stream has an authorized size");
+                    (file, length, permit)
+                });
+                (encode_frame(&response), stream, admission)
             })
             .await;
-            let (bytes, _admission) = match executed {
-                Ok(result) => (result.0, Some(result.1)),
+            let (bytes, stream, _admission) = match executed {
+                Ok((bytes, stream, admission)) => (bytes, stream, Some(admission)),
                 Err(_) => (
                     encode_frame(&Response::failure(
                         request_id,
@@ -252,16 +266,58 @@ pub(super) async fn serve_connection(
                         json!({}),
                     )),
                     None,
+                    None,
                 ),
             };
             if let Ok(bytes) = bytes {
-                let _ =
-                    send_bytes_with_timeout(&writer, &bytes, std::time::Duration::from_secs(10))
-                        .await;
+                if let Some((file, size, _permit)) = stream {
+                    let remaining = transfer_deadline.saturating_sub(admitted_at.elapsed());
+                    let _ = send_lfs_stream(&writer, &bytes, file, size, remaining).await;
+                } else {
+                    let _ = send_bytes_with_timeout(
+                        &writer,
+                        &bytes,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await;
+                }
             }
         });
     }
     while pending.join_next().await.is_some() {}
+}
+async fn send_lfs_stream(
+    writer: &Writer,
+    header: &[u8],
+    file: std::fs::File,
+    size: u64,
+    deadline: std::time::Duration,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::from_std(file).take(size);
+    let mut writer = writer.lock().await;
+    let sending = async {
+        writer.write_all(header).await?;
+        if tokio::io::copy(&mut file, &mut *writer).await? != size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Incomplete Git LFS stream",
+            ));
+        }
+        Ok(())
+    };
+    let result = tokio::time::timeout(deadline, sending)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Git LFS stream timed out",
+            ))
+        });
+    if result.is_err() {
+        let _ = writer.shutdown().await;
+    }
+    result
 }
 async fn send(
     writer: &tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>,

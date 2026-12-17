@@ -37,10 +37,13 @@ struct Args {
     listen: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/git")]
     git_executable: PathBuf,
-    /// Absolute administrator-selected official Git LFS client for pointer validation.
+    /// Absolute administrator-selected official Git LFS client for pointer validation and central hydration.
     /// Defaults to git-lfs beside the selected Git executable.
     #[arg(long)]
     git_lfs_executable: Option<PathBuf>,
+    /// Write the raw bytes of a direct lfs.read to a new file.
+    #[arg(long, conflicts_with = "socket")]
+    lfs_output: Option<PathBuf>,
     /// Absolute operator-held credential profile file (for example a read-only
     /// vault mount); defaults to credential_profiles.json in the state root.
     #[arg(long, conflicts_with = "socket")]
@@ -135,6 +138,15 @@ fn run(args: Args) -> Result<i32, Box<dyn std::error::Error>> {
         return Err("Command operation differs from input envelope".into());
     }
     let machine = args.json;
+    if args.lfs_output.is_some() && request.operation != aq_git_protocol::LFS_READ {
+        return Err("--lfs-output applies to lfs.read".into());
+    }
+    if request.operation == aq_git_protocol::LFS_READ && args.lfs_output.is_none() {
+        return Err(
+            "Direct lfs.read requires --lfs-output; socket consumers use the raw stream protocol"
+                .into(),
+        );
+    }
     let response = execute_request(args, (&operation, request), state, runtime)?;
     Ok(print_response(&response, machine, &operation)?)
 }
@@ -180,13 +192,45 @@ fn execute_request(
     } else if let Some(socket) = args.socket {
         runtime.block_on(client(socket, &request))?
     } else {
-        direct_service(
+        let service = direct_service(
             state.unwrap(),
             args.git_executable,
             args.git_lfs_executable,
             args.credential_profiles,
-        )?
-        .execute(request)
+        )?;
+        if let Some(path) = args.lfs_output {
+            let (response, file) = service.open_lfs_read(request, std::time::Instant::now());
+            if let Some(file) = file {
+                use std::{io::Read, os::unix::fs::OpenOptionsExt};
+                let size = response
+                    .result
+                    .as_ref()
+                    .and_then(|v| v["size"].as_u64())
+                    .expect("verified stream has an authorized size");
+                let mut verified = file.take(size);
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?;
+                let saved = std::io::copy(&mut verified, &mut out).and_then(|written| {
+                    if written != size {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "Incomplete Git LFS stream",
+                        ));
+                    }
+                    out.sync_all()
+                });
+                if let Err(error) = saved {
+                    let _ = std::fs::remove_file(path);
+                    return Err(error.into());
+                }
+            }
+            response
+        } else {
+            service.execute(request)
+        }
     })
 }
 fn direct_service(

@@ -23,6 +23,9 @@
       "diff.patch.paths",
       "blob",
       "lfs.inventory",
+      "lfs.fetch",
+      "lfs.read",
+      "lfs.probe",
       "contains",
       "query.batch",
       "workspace.create",
@@ -57,7 +60,8 @@
       "lfs": {
         "pointer_discovery": true,
         "smudge": false,
-        "fetch": false,
+        "fetch": true,
+        "read": "verified_raw_v1",
         "push": false
       }
     },

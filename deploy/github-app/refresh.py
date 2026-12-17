@@ -80,7 +80,7 @@ def jwt(client_id, key_path):
     return (payload + b"." + encode(signature)).decode("ascii")
 
 
-def installation_token_request(installation, repository):
+def installation_token_request(installation, repository, contents="write"):
     client_id, installation_id, key_path = installation
     if not re.fullmatch(r"[A-Za-z0-9.]{1,128}", client_id):
         raise RefreshError("invalid GitHub App client ID")
@@ -90,7 +90,7 @@ def installation_token_request(installation, repository):
         f"https://api.github.com/app/installations/{installation_id}/access_tokens",
         method="POST",
         data=json.dumps({
-            "repository_ids": [repository.id], "permissions": {"contents": "write"},
+            "repository_ids": [repository.id], "permissions": {"contents": contents},
         }).encode(),
         headers={
             "Authorization": f"Bearer {jwt(client_id, key_path)}",
@@ -121,12 +121,12 @@ def validate_repository(repositories, repository):
         raise ValueError
 
 
-def validate_permissions(permissions):
-    if permissions not in ({"contents": "write"}, {"contents": "write", "metadata": "read"}):
+def validate_permissions(permissions, contents="write"):
+    if permissions not in ({"contents": contents}, {"contents": contents, "metadata": "read"}):
         raise ValueError
 
 
-def validate_grant(body, repository):
+def validate_grant(body, repository, contents="write"):
     try:
         if len(body) > 65_536:
             raise ValueError
@@ -140,7 +140,7 @@ def validate_grant(body, repository):
         if expires <= datetime.now(timezone.utc) + timedelta(minutes=20):
             raise ValueError
         validate_repository(repositories, repository)
-        validate_permissions(permissions)
+        validate_permissions(permissions, contents)
     except (AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError):
         raise RefreshError("GitHub returned an invalid token, lifetime, or repository grant") from None
     return token, expires

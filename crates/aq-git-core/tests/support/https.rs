@@ -11,6 +11,7 @@ pub struct HttpsRemote {
     pub temp: tempfile::TempDir,
     child: Child,
     port: u16,
+    proxy: u16,
 }
 impl HttpsRemote {
     pub fn new() -> Self {
@@ -27,7 +28,7 @@ impl HttpsRemote {
                 "-subj",
                 "/CN=127.0.0.1",
                 "-addext",
-                "subjectAltName=IP:127.0.0.1",
+                "subjectAltName=IP:127.0.0.1,DNS:github.com",
                 "-keyout",
             ])
             .arg(temp.path().join("key.pem"))
@@ -62,11 +63,19 @@ impl HttpsRemote {
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let port = line
-            .trim()
+        let mut ports = line.split_whitespace();
+        let port = ports.next().expect("HTTPS fixture port").parse().unwrap();
+        let proxy = ports
+            .next()
+            .expect("HTTPS fixture proxy port")
             .parse()
-            .expect("HTTPS fixture must report its bound port");
-        Self { temp, child, port }
+            .unwrap();
+        Self {
+            temp,
+            child,
+            port,
+            proxy,
+        }
     }
     pub fn attach(&self, remote: &Path) {
         // The server serves a private link to the fixture's bare repository.
@@ -78,15 +87,25 @@ impl HttpsRemote {
     pub fn profile(&self) -> Value {
         json!({"kind":"https_token","remote_url":self.url(),"token_path":self.temp.path().join("token")})
     }
+    #[allow(dead_code)]
+    pub fn executable(&self) -> std::path::PathBuf {
+        self.temp.path().join("git-with-fixture-ca")
+    }
+    #[allow(dead_code)]
+    pub fn app_url(&self) -> &str {
+        "https://github.com/fixture/authorized.git"
+    }
     pub fn runner(&self) -> aq_git_core::git::GitRunner {
         // Trust only this test certificate while preserving real HTTPS validation
         // and the production helper. No sslVerify=false or URL rewrite.
-        let wrapper = self.temp.path().join("git-with-fixture-ca");
+        let wrapper = self.executable();
         fs::write(
             &wrapper,
             crate::test_git::script(format!(
-                "#!/bin/sh\nexec @GIT@ -c http.sslCAInfo='{}' \"$@\"\n",
-                self.temp.path().join("cert.pem").display()
+                "#!/bin/sh\nprintf '%s\\0' \"$@\" >> '{}'\nexec @GIT@ -c http.sslCAInfo='{}' -c http.https://github.com.proxy=http://127.0.0.1:{} \"$@\"\n",
+                self.temp.path().join("git-argv").display(),
+                self.temp.path().join("cert.pem").display(),
+                self.proxy
             )),
         )
         .unwrap();

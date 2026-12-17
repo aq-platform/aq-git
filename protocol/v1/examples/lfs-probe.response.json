@@ -1,0 +1,10 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs.probe-example",
+  "ok": true,
+  "result": {
+    "git_version": "git version 2.56.0",
+    "git_lfs_version": "git-lfs/3.6.1 (GitHub; linux amd64; go 1.23.3; git ea47a34b)",
+    "strict_pointer": true
+  }
+}

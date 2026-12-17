@@ -161,8 +161,9 @@ fn check_string(schema: &Value, text: &str) -> bool {
 
 fn matches_pattern(pattern: &str, text: &str) -> bool {
     match pattern {
-        "^[0-9a-f]{40}$" => {
-            text.len() == 40 && text.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+        "^[0-9a-f]{40}$" | "^[0-9a-f]{64}$" => {
+            text.len() == if pattern == "^[0-9a-f]{40}$" { 40 } else { 64 }
+                && text.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
         }
         "^refs/heads/" => {
             text.starts_with("refs/heads/") && aq_git_protocol::validate_ref(text).is_ok()
@@ -328,7 +329,7 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     }
     assert_eq!(
         operations.len(),
-        39,
+        42,
         "update fixture catalogue when operation list changes"
     );
     assert_error_examples(&root, &catalog);
@@ -608,4 +609,42 @@ fn pin_update_scope_requires_every_peer_field_and_examples_match_contracts() {
         assert_eq!(error["retry"], retry, "{code}");
         assert!(error["details"].as_object().is_some_and(|d| !d.is_empty()));
     }
+}
+
+#[test]
+fn lfs_server_stream_fixture_matches_authorized_request_and_framing() {
+    use std::io::{BufRead, Read};
+    let (root, catalog) = catalog();
+    let load = |name| std::fs::read(root.join("examples").join(name)).unwrap();
+    let request_bytes = load("lfs-read.request.json");
+    let request = decode_request(&request_bytes).unwrap();
+    let fixture = load("lfs-read.stream");
+    let mut stream = std::io::Cursor::new(fixture);
+    let mut header = Vec::new();
+    stream.read_until(b'\n', &mut header).unwrap();
+    let response = aq_git_protocol::decode_response(&header).unwrap();
+    assert_eq!(response.request_id, request.request_id);
+    let result = response.result.unwrap();
+    assert_eq!(result["sha256"], request.params["sha256"]);
+    assert_eq!(
+        result["inventory_sha256"],
+        request.params["inventory_sha256"]
+    );
+    let mut bytes = vec![0; result["size"].as_u64().unwrap() as usize];
+    stream.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes, b"fixture asset\n");
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+
+    let mut invalid: Value = serde_json::from_slice(&request_bytes).unwrap();
+    invalid["params"]["source"]["retention_handle"] =
+        invalid["params"]["source"]["observation_id"].clone();
+    assert!(!catalog.check(
+        &catalog.0["request.schema.json"],
+        &invalid,
+        "request.schema.json"
+    ));
+    let denied: Response =
+        aq_git_protocol::decode_response(&load("errors/lfs_scope_denied.json")).unwrap();
+    assert!(!denied.ok);
+    assert!(denied.result.is_none());
 }

@@ -16,6 +16,7 @@ use std::{
 };
 mod admission;
 mod execution;
+mod lfs;
 mod pipes;
 mod spawn_helper;
 use admission::Admission;
@@ -212,16 +213,7 @@ impl GitRunner {
         Ok(self)
     }
     pub(crate) fn check_lfs_pointer(&self, bytes: &[u8]) -> Result<bool> {
-        let parser = self.lfs_parser.as_ref().ok_or_else(|| {
-            Error::new(
-                "unsupported_feature",
-                "Configure the official Git LFS pointer parser",
-            )
-        })?;
-        parser.ensure_executable_unchanged().map_err(|_| {
-            Error::new("unsupported_feature", "Official Git LFS client unavailable or changed; configure its absolute path and restart")
-                .details(serde_json::json!({"reason":"lfs_client_unavailable"}))
-        })?;
+        let parser = self.lfs_client()?;
         // No repository configuration, hooks, endpoint, working tree or remote is
         // consulted. Only bounded pointer bytes reach the official parser.
         let output = parser.run_with(
@@ -244,6 +236,19 @@ impl GitRunner {
                 "Official Git LFS pointer validation failed",
             )),
         }
+    }
+    fn lfs_client(&self) -> Result<&GitRunner> {
+        let parser = self.lfs_parser.as_ref().ok_or_else(|| {
+            Error::new(
+                "unsupported_feature",
+                "Configure the official Git LFS pointer parser",
+            )
+        })?;
+        parser.ensure_executable_unchanged().map_err(|_| {
+            Error::new("unsupported_feature", "Official Git LFS client unavailable or changed; configure its absolute path and restart")
+                .details(serde_json::json!({"reason":"lfs_client_unavailable"}))
+        })?;
+        Ok(parser)
     }
     pub(crate) fn ensure_executable_unchanged(&self) -> Result<()> {
         let Some(initial) = self.initial_identity.as_ref() else {
