@@ -158,3 +158,43 @@ a live subreaper. Tokio's blocking executor is capped at 64 threads and releases
 idle threads after one second; cancellation retains admission permits until
 synchronous work actually finishes. Accepted mutations still complete or reach
 their execution deadline when the client disconnects.
+
+`repo.retain_commit` retains an exact direct child revision using the trusted
+repository binding. Supply `repository_identity`, `commit` (a typed SHA-1 OID),
+and exactly one of `ref` or `retention_handle`, together with the repository ID,
+expected binding generation and operation ID in the envelope. An allowed central
+branch is synchronized through the existing authenticated transport; the commit
+must be reachable from that observed head. Alternatively a live handle in the
+same repository and generation must cover the commit by ancestry. No arbitrary
+OID fetch, declaration URL lookup, recursive initialization or update hook runs.
+A historical commit outside those authorized histories needs an existing retained
+handle; its presence as an unrelated loose object is insufficient.
+
+The result keeps `repository_id`, `repository_identity`, `binding_generation`,
+`commit` and `retention_handle` together. The handle is the operation ID and
+retains that exact commit after connectivity and feature checks. Nested gitlinks
+are unsupported. Each consumer receives an independently releasable handle over
+shared child objects; a source handle can be released after the new pin succeeds.
+A retry replays its frozen receipt, and `resource_status` separately reports the
+current handle state. Use existing `retention.release` preconditions and operation
+IDs for idempotent release. Export uses existing `artifact.export` with
+`source == base == commit`, the returned handle, and no prerequisites for a cold
+receiver. The existing manifest binds the child identity and generation. Import
+into a worker binding for that child, then create the workspace at that exact
+commit. A parent bundle contains only the gitlink and cannot restore child bytes.
+
+Wrong identity or generation returns `binding_conflict`; a source handle for
+another repository returns `retention_conflict`; absent or uncovered commits and
+incomplete object closure return `object_unavailable`. Missing or released source
+handles return `retention_not_found` or `retention_released`. Disallowed refs and
+ambiguous source parameters return `invalid_request`. Transport errors retain the
+existing `remote_unavailable` / `remote_auth_failed` classification. Error text
+contains no declared URL. The server separately authorizes each child binding
+and associates the sibling with its parent identity, parent commit, metadata blob,
+literal destination and gitlink OID; declarations supply no authority. Parent
+lifetime tracking and multi-service orchestration remain server responsibilities.
+
+Disposable core artifact fixtures and the CLI trusted-socket scenario cover a
+cold child restoration at A after main advances to B and the upstream disappears.
+They run in `scripts/check-all` in the existing test binaries; no hosted service
+or container is needed for these Git primitives.

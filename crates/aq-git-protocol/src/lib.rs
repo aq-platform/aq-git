@@ -12,6 +12,8 @@ pub const WORKSPACE_SNAPSHOT: &str = "workspace.snapshot";
 /// Central-mode mutation: sync one allowed ref from the remote and retain its
 /// head commit. Params `{ref}`; result `{ref, head, retention_handle, synced_at_ms}`.
 pub const REPO_RETAIN_REF: &str = "repo.retain_ref";
+/// Retain an exact child commit covered by an allowed ref or active handle.
+pub const REPO_RETAIN_COMMIT: &str = "repo.retain_commit";
 /// Exact patch scoped to a caller-verified set of literal repository paths.
 pub const DIFF_PATCH_PATHS: &str = "diff.patch.paths";
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,6 +252,7 @@ impl Request {
                 | "repo.binding-update"
                 | "repo.sync"
                 | REPO_RETAIN_REF
+                | REPO_RETAIN_COMMIT
                 | "repo.cache-evict"
                 | "workspace.create"
                 | "workspace.checkpoint"

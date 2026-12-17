@@ -531,3 +531,5 @@ fn whitespace_metadata_survives_export_import_and_worker_checkout() {
         attributes.as_bytes()
     );
 }
+#[path = "artifact/historical.rs"]
+mod historical;
