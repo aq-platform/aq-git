@@ -549,3 +549,60 @@ fn retain_ref_refuses_unlisted_ref_worker_binding_and_missing_remote_ref() {
     ));
     assert_eq!(missing.error.unwrap().code, "object_unavailable");
 }
+
+#[test]
+fn retain_ref_replay_keeps_receipt_and_reports_refreshed_unchanged_main_ownership() {
+    let f = Fixture::new();
+    let first_request = retain_request(&f);
+    let first_response = f.service.execute(first_request.clone());
+    let first = first_response.result.clone().unwrap();
+    let status = &first_response.resource_status.unwrap()["retained_ref"];
+    assert_eq!(status["replayed"], false);
+    assert_eq!(status["current"], true);
+    assert_eq!(status["synced_at_ms"], first["synced_at_ms"]);
+
+    // A completed retain replays its exact receipt and says it is a replay.
+    let replay = f.service.execute(first_request.clone());
+    assert_eq!(replay.result.as_ref(), Some(&first));
+    let status = &replay.resource_status.unwrap()["retained_ref"];
+    assert_eq!(status["replayed"], true);
+    assert_eq!(status["synced_at_ms"], first["synced_at_ms"]);
+
+    // A fresh retain of unchanged main observes the remote again and keeps the handle.
+    let again_request = retain_request(&f);
+    let again_response = f.service.execute(again_request.clone());
+    let again = again_response.result.clone().unwrap();
+    assert_eq!(again["retention_handle"], first["retention_handle"]);
+    assert!(again["synced_at_ms"].as_i64().unwrap() > first["synced_at_ms"].as_i64().unwrap());
+    let status = &again_response.resource_status.unwrap()["retained_ref"];
+    assert_eq!(
+        (&status["replayed"], &status["current"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(status["synced_at_ms"], again["synced_at_ms"]);
+
+    // Retrying either completed operation keeps its receipt, while the
+    // separate ownership evidence carries the later verified observation.
+    for (request, receipt) in [(&first_request, &first), (&again_request, &again)] {
+        let replay = f.service.execute(request.clone());
+        assert_eq!(replay.result.as_ref(), Some(receipt));
+        assert_eq!(replay.operation_state.as_deref(), Some("complete"));
+        let status = &replay.resource_status.unwrap()["retained_ref"];
+        assert_eq!(status["replayed"], true);
+        assert_eq!(status["current"], true);
+        assert_eq!(status["synced_at_ms"], again["synced_at_ms"]);
+    }
+    assert_pinned_head(&f, &first);
+
+    // Once main moves, the old handle no longer owns the ref but still retains its source.
+    let next_head = advance_main(&f);
+    let moved = success(&f.service, retain_request(&f));
+    assert_eq!(moved["head"], oid(&next_head));
+    let replay = f.service.execute(first_request);
+    assert_eq!(replay.result.as_ref(), Some(&first));
+    let status = &replay.resource_status.unwrap()["retained_ref"];
+    assert_eq!(status["replayed"], true);
+    assert_eq!(status["current"], false);
+    assert_eq!(status["synced_at_ms"], serde_json::Value::Null);
+    assert_pinned_head(&f, &first);
+}
