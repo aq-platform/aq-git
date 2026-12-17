@@ -4,14 +4,52 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "candidate_id",
     "target",
     "expected_old"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "candidate_id"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "source_ref"
+            ]
+          },
+          {
+            "required": [
+              "expected_source"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "required": [
+        "source_ref"
+      ],
+      "not": {
+        "required": [
+          "candidate_id"
+        ]
+      }
+    }
   ],
   "properties": {
     "candidate_id": {
       "type": "string",
       "format": "uuid"
+    },
+    "source_ref": {
+      "type": "string",
+      "pattern": "^refs/heads/"
+    },
+    "expected_source": {
+      "$ref": "request.schema.json#/$defs/object_id",
+      "description": "Exact commit expected on source_ref before publishing."
     },
     "target": {
       "type": "string",

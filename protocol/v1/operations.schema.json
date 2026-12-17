@@ -1130,6 +1130,14 @@
         "candidate_id": {
           "$ref": "#/$defs/uuid"
         },
+        "source_ref": {
+          "type": "string",
+          "pattern": "^refs/heads/"
+        },
+        "expected_source": {
+          "$ref": "#/$defs/oid",
+          "description": "Exact commit expected on source_ref before publishing."
+        },
         "target": {
           "type": "string",
           "pattern": "^refs/heads/"
@@ -1147,9 +1155,39 @@
         }
       },
       "required": [
-        "candidate_id",
         "target",
         "expected_old"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "candidate_id"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "source_ref"
+                ]
+              },
+              {
+                "required": [
+                  "expected_source"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "source_ref"
+          ],
+          "not": {
+            "required": [
+              "candidate_id"
+            ]
+          }
+        }
       ]
     },
     "ref_delete": {

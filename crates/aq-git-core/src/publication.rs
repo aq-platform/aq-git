@@ -104,6 +104,9 @@ pub struct PublicationRecord {
     /// `candidate` then holds the branch's commit and `candidate_id` is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
+    /// Verified LFS range receipt recorded after confirming all required objects upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs_receipt: Option<Value>,
 }
 impl PublicationRecord {
     /// The candidate whose retention this publication depends on, if any.
@@ -275,6 +278,35 @@ impl RepositoryService {
         }
         Ok(())
     }
+    pub(crate) fn check_target_not_held(&self, repo: &str, target: &str) -> Result<()> {
+        let hold: Option<TargetHold> = self.root.read_json(Self::target_path(repo, target))?;
+        if let Some(hold) = hold
+            && hold.active
+        {
+            if hold.version != 1
+                || hold.target != target
+                || operations::id(&hold.operation_id).is_err()
+            {
+                return Err(Error::new(
+                    "state_corrupt",
+                    "publication hold identity does not match its destination",
+                ));
+            }
+            let previous = self.publication_record(repo, &hold.operation_id)?;
+            if !matches!(
+                previous.state.as_str(),
+                "applied" | "already_present" | "rejected" | "resolved"
+            ) || previous.result.is_none()
+            {
+                return Err(Error::new(
+                    "operation_indeterminate",
+                    "destination has an unresolved publication",
+                )
+                .details(json!({"blocking_operation_id": hold.operation_id, "target": target})));
+            }
+        }
+        Ok(())
+    }
     fn release_target_hold(&self, p: &PublicationRecord) -> Result<()> {
         let Some(hold) = self.read_target_hold(p)? else {
             return Ok(());
@@ -344,7 +376,7 @@ impl RepositoryService {
         if advertised.stdout.is_empty() {
             return Ok(("0".repeat(40), chrono::Utc::now().to_rfc3339()));
         }
-        validate_target_advertisement(&advertised.stdout, &p.target)?;
+        let _ = validate_target_advertisement(&advertised.stdout, &p.target)?;
         let reference = format!("refs/aq-git/publication-observations/{operation}");
         let args = vec![
             "fetch".into(),
@@ -379,6 +411,71 @@ impl RepositoryService {
             vec!["update-ref".into(), "-d".into(), reference, oid.clone()],
         )?;
         Ok((oid, timestamp))
+    }
+    fn observe_remote_ref(
+        &self,
+        b: &Binding,
+        repo: &str,
+        target: &str,
+        operation: &str,
+        suffix: &str,
+    ) -> Result<Option<String>> {
+        let advertised = self.repositories.remote_run(
+            b,
+            &[
+                "ls-remote".into(),
+                "--refs".into(),
+                "--".into(),
+                b.remote_url.clone().unwrap(),
+                target.into(),
+            ],
+            Duration::from_secs(300),
+        )?;
+        if !advertised.status.success() {
+            return Err(Error::new(
+                "remote_unavailable",
+                "authoritative target could not be observed",
+            ));
+        }
+        if advertised.stdout.is_empty() {
+            return Ok(None);
+        }
+        let oid = validate_target_advertisement(&advertised.stdout, target)?;
+        if self.commit_exists(repo, &oid).is_ok() {
+            return Ok(Some(oid));
+        }
+        let reference = format!("refs/aq-git/publication-observations/{operation}-{suffix}");
+        let args = vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            "--no-write-fetch-head".into(),
+            b.remote_url.clone().unwrap(),
+            format!("+{target}:{reference}"),
+        ];
+        let output = self
+            .repositories
+            .remote_run(b, &args, Duration::from_secs(300))?;
+        if !output.status.success() {
+            return Err(Error::new(
+                "remote_unavailable",
+                "authoritative target could not be observed",
+            ));
+        }
+        let fetched = String::from_utf8_lossy(&self.repositories.git(
+            repo,
+            vec!["rev-parse".into(), "--verify".into(), reference.clone()],
+        )?)
+        .trim()
+        .to_string();
+        operations::oid(&ObjectId {
+            algorithm: "sha1".into(),
+            hex: fetched.clone(),
+        })?;
+        self.repositories.git(
+            repo,
+            vec!["update-ref".into(), "-d".into(), reference, fetched.clone()],
+        )?;
+        Ok(Some(fetched))
     }
     pub(crate) fn publication_handle(&self, r: &Request) -> Result<Value> {
         let b = self.publication_binding(r)?;
@@ -548,6 +645,7 @@ impl RepositoryService {
             result: None,
             resolved_by: None,
             source_ref: Some(source),
+            lfs_receipt: None,
         })
     }
 }
@@ -590,7 +688,7 @@ fn absent(oid: &str) -> bool {
     oid == "0000000000000000000000000000000000000000"
 }
 
-fn validate_target_advertisement(bytes: &[u8], expected: &str) -> Result<()> {
+fn validate_target_advertisement(bytes: &[u8], expected: &str) -> Result<String> {
     // Never interpret a malformed advertisement as an absent target.
     let advertisement = std::str::from_utf8(bytes)
         .map_err(|_| Error::new("remote_unavailable", "Invalid target advertisement"))?;
@@ -609,7 +707,7 @@ fn validate_target_advertisement(bytes: &[u8], expected: &str) -> Result<()> {
         algorithm: "sha1".into(),
         hex: oid.into(),
     })?;
-    Ok(())
+    Ok(oid.into())
 }
 
 impl Resolve {

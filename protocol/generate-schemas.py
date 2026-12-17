@@ -74,7 +74,19 @@ pin_fields=['parent_repository_id','parent_commit','modules_blob_oid','path','ol
 defs['pin_update']=obj({'parent_repository_id':ref('uuid'),'parent_commit':ref('oid'),'modules_blob_oid':ref('oid'),'path':{'type':'string','minLength':1,'maxLength':4096},'old_oid':ref('oid'),'child_repository_id':ref('uuid'),'child_binding_generation':uint(1),'delivered_oid':ref('oid'),'delivery_receipt_id':ref('uuid')},pin_fields)
 add('candidate.create',obj({'base':ref('oid'),'sources':arr(obj({'oid':ref('oid'),'retention_handle':ref('uuid')},['oid','retention_handle']),maxItems=64),'commit':ref('commit'),'merge_profile':{'const':'git-ort-v1'},'supersedes':{'anyOf':[ref('uuid'),{'type':'null'}]},'pin_update':ref('pin_update')},['base','sources','commit']))
 add('candidate.show',obj({'candidate_id':ref('uuid')},['candidate_id']))
-add('publish',obj({'candidate_id':ref('uuid'),'target':{'type':'string','pattern':'^refs/heads/'},'expected_old':dict(ref('oid'),description='Exact old commit; forty zeroes requires the target branch to be absent.'),'update':{'enum':['fast_forward','replace'],'description':'replace is limited to allowed_target_prefixes branches and swaps the branch under the exact expected_old lease.'}},['candidate_id','target','expected_old']))
+publish_params = obj({
+    'candidate_id': ref('uuid'),
+    'source_ref': {'type': 'string', 'pattern': '^refs/heads/'},
+    'expected_source': dict(ref('oid'), description='Exact commit expected on source_ref before publishing.'),
+    'target': {'type': 'string', 'pattern': '^refs/heads/'},
+    'expected_old': dict(ref('oid'), description='Exact old commit; forty zeroes requires the target branch to be absent.'),
+    'update': {'enum': ['fast_forward', 'replace'], 'description': 'replace is limited to allowed_target_prefixes branches and swaps the branch under the exact expected_old lease.'},
+}, ['target', 'expected_old'])
+publish_params['oneOf'] = [
+    {'required': ['candidate_id'], 'not': {'anyOf': [{'required': ['source_ref']}, {'required': ['expected_source']}]}},
+    {'required': ['source_ref'], 'not': {'required': ['candidate_id']}},
+]
+add('publish', publish_params)
 add('ref.delete',obj({'ref':{'type':'string','pattern':'^refs/heads/','description':'Branch under an allowed_target_prefixes namespace; exact allowed_targets and allowed_refs are never deletable.'},'expected_old':{'anyOf':[ref('oid'),{'type':'null'}],'description':'Exact old commit lease; null deletes whatever head is observed.'},'remote':dict(BOOL,description='Also delete the branch on the authoritative remote under the expected_old lease.')},['ref','expected_old','remote']))
 add('operation.show',obj({'target_operation_id':ref('uuid')},['target_operation_id']))
 target={'target_operation_id':ref('uuid'),'expected_generation':uint(1)}
@@ -162,7 +174,7 @@ manifest=dict(format_version=1,repository_id=uid,repository_identity='fixture',b
 candidate=dict(candidate_id=handle,state='ready',base=oid,sources=[{'oid':other,'retention_handle':handle}],merge_profile='git-ort-v1',git_version='git version 2.43.0',commit=commit,supersedes=None,candidate=other,clean_prefix=other,conflict_step=None,conflicting_paths=[],conflict_paths_truncated=False,conflict_path_count=0,retention_handle=handle)
 results={
  'submodules':dict(repository_id=uid,repository_identity='fixture',binding_generation=1,commit=oid,gitmodules_blob=other,entries=[dict(path='deps/shared',oid=other,name='shared',declaration=dict(path='deps/shared',url='../child.git'))]),
- 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1','gitlink_protection':'authorized_pin_update_v1','feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':True,'read':'verified_raw_v1','push':False,'source_exchange':'verified_range_v1'}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
+ 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1','gitlink_protection':'authorized_pin_update_v1','feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':True,'read':'verified_raw_v1','push':True,'source_exchange':'verified_range_v1'}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
  'service.metrics':dict(git=dict(spawns=0,active=0,duration_micros=0,output_bytes=0,timeouts=0,output_limits=0),queries=dict(cache_bytes=0,cache_entries=0,object_exchanges=0)),
  'doctor':dict(state_format=1,inspected_operations=0,inspection_limit=1000,findings=[],process_incarnation=None),
  'repo.register':binding_result,'repo.show':binding_result,'repo.binding-update':dict(binding_result,binding_generation=2),
@@ -225,6 +237,7 @@ for name, operation_name, parameters in [
     # Pull-request head namespaces: create or replace refs/heads/aq/* under an exact lease.
     ('repo-register-target-prefixes', 'repo.register', {'identity':'fixture','mode':'central','remote_url':'https://github.com/example/project.git','credential_profile':'github-project','allowed_refs':['refs/heads/main'],'allowed_targets':['refs/heads/main'],'allowed_target_prefixes':['refs/heads/aq/']}),
     ('publish-replace-head', 'publish', {'candidate_id':handle,'target':'refs/heads/aq/'+handle,'expected_old':{'algorithm':'sha1','hex':'a'*40},'update':'replace'}),
+    ('publish-branch', 'publish', {'source_ref':'refs/heads/aq/'+handle,'expected_source':other,'target':'refs/heads/aq/'+handle,'expected_old':{'algorithm':'sha1','hex':'0'*40}}),
 ]:
     request = dict(protocol_version=1, request_id=name+'-example', operation=operation_name, repository_id=uid, operation_id=operation, expected_binding_generation=0 if operation_name=='repo.register' else 1, params=parameters)
     (ROOT/'examples'/f'{name}.request.json').write_text(json.dumps(request, indent=2)+'\n')

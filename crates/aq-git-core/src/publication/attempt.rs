@@ -83,7 +83,18 @@ impl PublicationAttempt<'_> {
         if let Some(result) = self.preflight(&mut publication)? {
             return Ok(result);
         }
-        self.push(&mut publication, journal.generation, deadline_ms)
+        if let Err(error) = self.upload_lfs(&mut publication, deadline_ms) {
+            if crate::service::is_terminal_mutation_error(&error) {
+                self.reject_preflight(&mut publication, &error.code)?;
+            }
+            return Err(error);
+        }
+        let current = self
+            .service
+            .root
+            .operation(op)?
+            .ok_or_else(|| Error::new("operation_not_found", "missing publication intent"))?;
+        self.push(&mut publication, current, deadline_ms)
     }
     fn load(&self, params: Publish) -> Result<PublicationRecord> {
         let b = self.binding;
@@ -168,6 +179,7 @@ impl PublicationAttempt<'_> {
             result: None,
             resolved_by: None,
             source_ref: None,
+            lfs_receipt: None,
         }
     }
     fn preflight(&self, publication: &mut PublicationRecord) -> Result<Option<Value>> {
@@ -274,16 +286,131 @@ impl PublicationAttempt<'_> {
         )
     }
 
+    fn publication_exclusions(&self, publication: &PublicationRecord) -> Result<Vec<String>> {
+        let repo = &publication.repository_id;
+        let mut exclude = Vec::new();
+        if !absent(&publication.expected_old)
+            && self
+                .service
+                .commit_exists(repo, &publication.expected_old)
+                .is_ok()
+        {
+            exclude.push(publication.expected_old.clone());
+        }
+        // When creating or replacing a non-main branch, exclude remote main so
+        // only newly reachable commits are scanned and verified for upload.
+        if publication.target != crate::git_http::MAIN_REF
+            && (absent(&publication.expected_old) || publication.update == UpdateMode::Replace)
+            && let Some(remote_main) = self.service.observe_remote_ref(
+                self.binding,
+                repo,
+                crate::git_http::MAIN_REF,
+                self.op,
+                "main",
+            )?
+            && !exclude.contains(&remote_main)
+        {
+            exclude.push(remote_main);
+        }
+        Ok(exclude)
+    }
+
+    fn upload_lfs(
+        &self,
+        publication: &mut PublicationRecord,
+        deadline_ms: Option<u64>,
+    ) -> Result<()> {
+        let b = self.binding;
+        let op = self.op;
+        let repo = &publication.repository_id;
+        let pool = self.service.repositories.pool_path(repo);
+        let exclude = self.publication_exclusions(publication)?;
+        let coverage = self.service.lfs_publication_coverage(
+            &pool,
+            &publication.candidate,
+            &exclude,
+            b.allow_lfs(),
+        )?;
+        if coverage.objects.is_empty() {
+            return Ok(());
+        }
+        let current = self
+            .service
+            .root
+            .operation(op)?
+            .ok_or_else(|| Error::new("operation_not_found", "missing publication intent"))?;
+        if current.metadata["lfs_range"].is_null() {
+            self.service.record_pending_lfs(op, &coverage)?;
+        }
+        coverage.require_available(self.service, repo)?;
+        let remote = b
+            .remote_url
+            .as_deref()
+            .ok_or_else(lfs_push_https_required)?;
+        if remote.contains('\\') {
+            return Err(lfs_push_https_required());
+        }
+        crate::git::credentials::https_scope(remote).map_err(|_| lfs_push_https_required())?;
+        let auth = crate::git::credentials::RemoteAuth::load_lfs(
+            &self.service.root,
+            self.service.repositories.credential_profiles.as_deref(),
+            b,
+        )?;
+        let transfer_dir = self
+            .service
+            .root
+            .create_dir(format!("repositories/{repo}/lfs-transfer"))?;
+        let sandbox = tempfile::Builder::new()
+            .prefix("push-")
+            .tempdir_in(transfer_dir)?;
+        let timeout = Duration::from_millis(deadline_ms.unwrap_or(300_000).min(300_000));
+        self.service.repositories.runner.push_lfs(
+            sandbox.path(),
+            &pool,
+            remote,
+            &publication.candidate,
+            &auth,
+            (&coverage.objects, timeout),
+        )?;
+        let mut receipt = coverage.receipt(&json!({
+            "repository_id": repo,
+            "binding_generation": b.binding_generation,
+            "target": publication.target,
+            "expected_old": operations::wire_oid(&publication.expected_old),
+            "candidate": operations::wire_oid(&publication.candidate),
+            "operation_id": op,
+        }))?;
+        let bytes = coverage
+            .objects
+            .values()
+            .try_fold(0_u64, |sum, &size| sum.checked_add(size))
+            .ok_or_else(|| Error::new("limit_exceeded", "LFS publication byte total overflow"))?;
+        receipt["bytes"] = json!(bytes);
+        publication.lfs_receipt = Some(receipt);
+        self.service.save_publication(publication)?;
+        Ok(())
+    }
+
     fn push(
         &self,
         publication: &mut PublicationRecord,
-        generation: u64,
+        current: crate::state::OperationRecord,
         deadline_ms: Option<u64>,
     ) -> Result<Value> {
         let b = self.binding;
         let op = self.op;
         // This durable phase is the non-redispatch boundary, even if spawning fails.
-        self.service.root.advance_operation(op,generation,"dispatched",json!({"target":publication.target,"candidate":publication.candidate,"expected_old":publication.expected_old}))?;
+        let mut metadata = if current.metadata.is_object() {
+            current.metadata
+        } else {
+            json!({})
+        };
+        metadata["target"] = json!(publication.target);
+        metadata["candidate"] = json!(publication.candidate);
+        metadata["expected_old"] = json!(publication.expected_old);
+        self.service
+            .root
+            .advance_operation(op, current.generation, "dispatched", metadata)?;
         publication.state = "dispatched".into();
         self.service.save_publication(publication)?;
         let args = push_args(publication, b);
@@ -319,7 +446,10 @@ impl PublicationAttempt<'_> {
             let applied = applied_update(flag, publication);
             if applied && output.status.success() {
                 let candidate = publication.candidate.clone();
-                let result = json!({"outcome":"applied","target":publication.target,"old":operations::wire_oid(&publication.expected_old),"new":operations::wire_oid(&candidate),"acknowledged_at":chrono::Utc::now().to_rfc3339()});
+                let mut result = json!({"outcome":"applied","target":publication.target,"old":operations::wire_oid(&publication.expected_old),"new":operations::wire_oid(&candidate),"acknowledged_at":chrono::Utc::now().to_rfc3339()});
+                if let Some(lfs) = publication.lfs_receipt.clone() {
+                    result["lfs"] = lfs;
+                }
                 return self
                     .service
                     .finish_publication(publication, "applied", result);
@@ -411,4 +541,11 @@ fn flag_for_target(
         RejectionClass::Unknown
     };
     Some((flag[0], class))
+}
+
+fn lfs_push_https_required() -> Error {
+    Error::new(
+        "unsupported_feature",
+        "Upstream Git LFS push requires a bound HTTPS remote",
+    )
 }

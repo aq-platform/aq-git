@@ -1,0 +1,20 @@
+{
+  "protocol_version": 1,
+  "request_id": "publish-branch-example",
+  "operation": "publish",
+  "repository_id": "11111111-1111-4111-8111-111111111111",
+  "operation_id": "33333333-3333-4333-8333-333333333333",
+  "expected_binding_generation": 1,
+  "params": {
+    "source_ref": "refs/heads/aq/22222222-2222-4222-8222-222222222222",
+    "expected_source": {
+      "algorithm": "sha1",
+      "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "target": "refs/heads/aq/22222222-2222-4222-8222-222222222222",
+    "expected_old": {
+      "algorithm": "sha1",
+      "hex": "0000000000000000000000000000000000000000"
+    }
+  }
+}

@@ -194,6 +194,9 @@ impl RepositoryService {
             .transpose()?;
         let name = params.name.as_str();
         params.validate_scope(&b)?;
+        if params.remote {
+            self.check_target_not_held(&b.repository_id, name)?;
+        }
         // Check both leases before any effect so a mismatch leaves nothing half deleted.
         let repo = &b.repository_id;
         let local = self.pool_ref(repo, name)?;
