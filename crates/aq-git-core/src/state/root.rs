@@ -5,7 +5,10 @@ use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 /// Deterministic durability fault injection for crash-ordering verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +26,24 @@ pub(crate) struct Inner {
     pub directory: File,
     pub mutex: Mutex<()>,
     pub fault: Mutex<Option<(usize, WriteFault)>>,
+    pub owner_pid: u32,
+    pub unlock_on_drop: AtomicBool,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if self.unlock_on_drop.load(Ordering::Acquire) && std::process::id() == self.owner_pid {
+            // Release the open-file-description flock before closing `_lock` so a
+            // sibling thread's transient fork-to-exec child holding an O_CLOEXEC
+            // duplicate descriptor cannot keep ownership alive after drop.
+            loop {
+                if unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) } == 0
+                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            }
+        }
+    }
 }
 fn io(e: std::io::Error) -> Error {
     Error::new(
@@ -81,6 +102,8 @@ impl StateRoot {
                 _lock: lock,
                 mutex: Mutex::new(()),
                 fault: Mutex::new(None),
+                owner_pid: std::process::id(),
+                unlock_on_drop: AtomicBool::new(true),
             }),
         };
         match root.read_json::<serde_json::Value>("format.json")? {
@@ -105,6 +128,12 @@ impl StateRoot {
     }
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+    /// Keep the owner lock bound to open-file-description closure instead of
+    /// unlocking on drop. Call before forking a child that intentionally shares
+    /// lock ownership with its parent (such as the CLI guard/engine pair).
+    pub fn retain_lock_across_fork(&self) {
+        self.inner.unlock_on_drop.store(false, Ordering::Release);
     }
     fn parent_fd(&self, relative: &Path, create: bool) -> Result<(File, std::ffi::CString)> {
         let components: Vec<_> = relative.components().collect();
