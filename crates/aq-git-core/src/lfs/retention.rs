@@ -91,7 +91,6 @@ impl RepositoryService {
         tips: impl IntoIterator<Item = impl AsRef<str>>,
         allow_lfs: bool,
     ) -> Result<Coverage> {
-        let mut coverage = Coverage::default();
         let tips: BTreeSet<_> = tips
             .into_iter()
             .map(|tip| tip.as_ref().to_owned())
@@ -110,12 +109,53 @@ impl RepositoryService {
             commits.extend(found.lines().map(str::to_owned));
             commits.insert(base.to_owned());
         }
+        self.inspect_commits_coverage(path, commits, allow_lfs)
+    }
+
+    /// Inspects every commit reachable from `tip` that is not reachable from any
+    /// commit in `exclude` (the entire newly reachable publication range).
+    pub(crate) fn lfs_publication_coverage(
+        &self,
+        path: &Path,
+        tip: &str,
+        exclude: &[String],
+        allow_lfs: bool,
+    ) -> Result<Coverage> {
+        let mut args = vec![
+            "rev-list".into(),
+            format!("--max-count={}", MAX_RANGE_REVISIONS + 1),
+            tip.into(),
+        ];
+        for commit in exclude {
+            args.push(format!("^{commit}"));
+        }
+        let bytes = self.git_at(path, args)?;
+        let found = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::new("git_failed", "Invalid publication revision list"))?;
+        let mut commits: BTreeSet<String> = found
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if exclude.is_empty() {
+            commits.insert(tip.to_owned());
+        }
+        self.inspect_commits_coverage(path, commits, allow_lfs)
+    }
+
+    fn inspect_commits_coverage(
+        &self,
+        path: &Path,
+        commits: BTreeSet<String>,
+        allow_lfs: bool,
+    ) -> Result<Coverage> {
         if commits.len() > MAX_RANGE_REVISIONS {
             return Err(Error::new(
                 "limit_exceeded",
                 "LFS source range exceeds revision limit",
             ));
         }
+        let mut coverage = Coverage::default();
         // Repeated commits with identical trees need only one inventory scan.
         let mut trees = BTreeSet::new();
         for commit in commits {

@@ -95,6 +95,36 @@ impl HttpsRemote {
     pub fn app_url(&self) -> &str {
         "https://github.com/fixture/authorized.git"
     }
+    #[allow(dead_code)]
+    pub fn cert_path(&self) -> std::path::PathBuf {
+        self.temp.path().join("cert.pem")
+    }
+    #[allow(dead_code)]
+    pub fn proxy_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.proxy)
+    }
+    #[allow(dead_code)]
+    pub fn set_mode(&self, mode: &str) {
+        fs::write(self.temp.path().join("lfs-mode"), mode).unwrap();
+    }
+    #[allow(dead_code)]
+    pub fn set_interrupt_oid(&self, oid: Option<&str>) {
+        let path = self.temp.path().join("lfs-interrupt-oid");
+        match oid {
+            Some(oid) => fs::write(path, oid).unwrap(),
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    #[allow(dead_code)]
+    pub fn drop_next_push_response(&self) {
+        fs::write(self.temp.path().join("git-push-drop-response"), "1").unwrap();
+    }
+    #[allow(dead_code)]
+    pub fn events(&self) -> String {
+        fs::read_to_string(self.temp.path().join("events")).unwrap_or_default()
+    }
     pub fn runner(&self) -> aq_git_core::git::GitRunner {
         // Trust only this test certificate while preserving real HTTPS validation
         // and the production helper. No sslVerify=false or URL rewrite.

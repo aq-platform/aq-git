@@ -37,7 +37,7 @@ struct Args {
     listen: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/git")]
     git_executable: PathBuf,
-    /// Absolute administrator-selected official Git LFS client for pointer validation and central hydration.
+    /// Absolute administrator-selected official Git LFS client for pointer validation, central hydration, and publication.
     /// Defaults to git-lfs beside the selected Git executable.
     #[arg(long)]
     git_lfs_executable: Option<PathBuf>,

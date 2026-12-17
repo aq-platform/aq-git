@@ -62,7 +62,7 @@
         "smudge": false,
         "fetch": true,
         "read": "verified_raw_v1",
-        "push": false,
+        "push": true,
         "source_exchange": "verified_range_v1"
       }
     },

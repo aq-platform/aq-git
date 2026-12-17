@@ -274,6 +274,41 @@ fn ref_delete_requires_central_binding_with_remote() {
     );
     assert_eq!(success(service.execute(local))["outcome"], "already_absent");
 }
+
+#[test]
+fn remote_ref_delete_refuses_while_branch_publication_is_indeterminate() {
+    let mut f = Fixture::new();
+    let head = "refs/heads/aq/task-held";
+    let zero = "0".repeat(40);
+    f.suppress_push_output();
+    let create = publish_to(&f, &f.candidate, (head, &zero), "fast_forward");
+    let id = create.operation_id.clone().unwrap();
+    assert_indeterminate(&f, create);
+    assert_eq!(git(&f.remote, &["rev-parse", head]), f.source);
+    let blocked = f
+        .service
+        .execute(delete_ref(&f, head, Some(&f.source), true))
+        .error
+        .unwrap();
+    assert_eq!(blocked.code, "operation_indeterminate");
+    assert_eq!(blocked.details["blocking_operation_id"], id);
+    assert!(remote_has(&f, head));
+    // Reconciling the branch publication unblocks cleanup independently of main.
+    let target = f.service.root.operation(&id).unwrap().unwrap();
+    let reconciled = success(f.service.execute(request(
+        &f.repo,
+        "operation.reconcile",
+        json!({"target_operation_id":id,"expected_generation":target.generation}),
+    )));
+    assert_eq!(reconciled["resolution"]["outcome"], "already_present");
+    f.service.repositories.runner = GitRunner::new(crate::test_git::executable().into());
+    let deleted = success(
+        f.service
+            .execute(delete_ref(&f, head, Some(&f.source), true)),
+    );
+    assert_eq!(deleted["remote"]["outcome"], "deleted");
+    assert!(!remote_has(&f, head));
+}
 fn assert_changed_commits(outcome: &Value, [old, new]: [&str; 2]) {
     assert_eq!(outcome["old"], oid(old));
     assert_eq!(outcome["new"], oid(new));

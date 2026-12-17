@@ -742,3 +742,237 @@ fn lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket() {
     );
     assert_eq!(fs::read(output).unwrap(), asset);
 }
+
+#[test]
+fn lfs_official_client_publish_over_cli_and_socket() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let https_dir = temp.path().join("https");
+    fs::create_dir(&https_dir).unwrap();
+    let cert = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1,DNS:github.com",
+            "-keyout",
+        ])
+        .arg(https_dir.join("key.pem"))
+        .arg("-out")
+        .arg(https_dir.join("cert.pem"))
+        .output()
+        .unwrap();
+    assert!(cert.status.success());
+    let token_path = https_dir.join("token");
+    let token = format!("cli-lfs-token-{}", uuid::Uuid::new_v4());
+    fs::write(&token_path, &token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(https_dir.join("accepted-token"), &token).unwrap();
+
+    let work = temp.path().join("work");
+    fs::create_dir(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    fs::create_dir(work.join("design")).unwrap();
+    fs::write(
+        work.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let v1: Vec<u8> = (0_u8..=255).collect::<Vec<_>>().repeat(4096);
+    let mut v2 = v1.clone();
+    v2.extend_from_slice(b"revision 2");
+    let make_pointer = |bytes: &[u8]| -> (String, String) {
+        let tmp_asset = work.join(".git/asset-tmp");
+        fs::write(&tmp_asset, bytes).unwrap();
+        let sha_out = Command::new("sha256sum").arg(&tmp_asset).output().unwrap();
+        assert!(sha_out.status.success());
+        let digest = String::from_utf8(sha_out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        let ptr_out = Command::new(test_git::git_lfs_executable())
+            .env_clear()
+            .args(["pointer", "--file", tmp_asset.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(ptr_out.status.success());
+        let _ = fs::remove_file(&tmp_asset);
+        let text = String::from_utf8(ptr_out.stdout).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {}\n",
+                bytes.len()
+            )
+        );
+        (text, digest)
+    };
+    let (v1_ptr, v1_sha) = make_pointer(&v1);
+    let (v2_ptr, v2_sha) = make_pointer(&v2);
+    fs::write(work.join("design/brand logo.bin"), &v1_ptr).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "base asset"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+    let bare = temp.path().join("remote.git");
+    git(&work, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+    std::os::unix::fs::symlink(&bare, https_dir.join("repo.git")).unwrap();
+    fs::create_dir(https_dir.join("assets")).unwrap();
+    fs::write(https_dir.join("assets").join(&v1_sha), &v1).unwrap();
+
+    struct DropChild(Child);
+    impl Drop for DropChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let server_script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../aq-git-core/tests/support/https_server.py");
+    let mut server = DropChild(
+        Command::new("python3")
+            .arg(&server_script)
+            .arg(&https_dir)
+            .arg(test_git::executable())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ports = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut ports)
+        .unwrap();
+    let port: u16 = ports.split_whitespace().next().unwrap().parse().unwrap();
+    let remote_url = format!("https://127.0.0.1:{port}/repo.git");
+
+    let git_wrapper = temp.path().join("git-with-ca");
+    fs::write(
+        &git_wrapper,
+        test_git::script(format!(
+            "#!/bin/sh\nexec @GIT@ -c http.sslCAInfo='{}' \"$@\"\n",
+            https_dir.join("cert.pem").display()
+        )),
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut service = Runtime::start_with_clients(
+        temp.path().join("central"),
+        temp.path().join("central.sock"),
+        Some(&git_wrapper),
+        Some(test_git::git_lfs_executable()),
+    );
+    fs::write(
+        service.root.join("credential_profiles.json"),
+        json!({"https":{"kind":"https_token","remote_url":remote_url,"token_path":token_path}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        service.root.join("credential_profiles.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let caps = exchange(
+        &service.socket,
+        &json!({"protocol_version":1,"request_id":"caps","operation":"capabilities","params":{}}),
+    );
+    assert_eq!(caps["result"]["git"]["lfs"]["push"], true);
+    assert!(
+        !caps["result"]["git"]["unsupported_features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lfs_push"))
+    );
+
+    let repo = uuid::Uuid::new_v4().to_string();
+    service.call(
+        &repo,
+        "repo.register",
+        json!({
+            "identity":"cli-lfs","mode":"central","remote_url":remote_url,
+            "allowed_refs":["refs/heads/main"],"allowed_targets":["refs/heads/main"],
+            "allowed_target_prefixes":["refs/heads/aq/"],
+            "credential_profile":"https","feature_profile":"lfs_v1"
+        }),
+    );
+    service.call(&repo, "repo.sync", json!({}));
+
+    let workspace = service.call(&repo, "workspace.create", json!({"base": oid(&base)}));
+    let ws_path = Path::new(workspace["path"].as_str().unwrap());
+    let seed_ws = |sha: &str, data: &[u8]| {
+        let d = ws_path
+            .join(".git/lfs/objects")
+            .join(&sha[..2])
+            .join(&sha[2..4]);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join(sha), data).unwrap();
+    };
+    seed_ws(&v1_sha, &v1);
+    seed_ws(&v2_sha, &v2);
+    fs::write(ws_path.join("design/brand logo.bin"), &v2_ptr).unwrap();
+    let cp1 = service.call(
+        &repo,
+        "workspace.checkpoint",
+        json!({
+            "workspace_id": workspace["workspace_id"],
+            "expected_generation": 1,
+            "expected_head": oid(&base),
+            "quiescent": true,
+            "mode": "all",
+            "commit": {"name":"Fixture","email":"f@example.test","message":"edit asset"}
+        }),
+    );
+    let edited_oid = cp1["source"]["hex"].as_str().unwrap().to_owned();
+    fs::write(ws_path.join("design/brand logo.bin"), &v1_ptr).unwrap();
+    let cp2 = service.call(
+        &repo,
+        "workspace.checkpoint",
+        json!({
+            "workspace_id": workspace["workspace_id"],
+            "expected_generation": 2,
+            "expected_head": oid(&edited_oid),
+            "quiescent": true,
+            "mode": "all",
+            "commit": {"name":"Fixture","email":"f@example.test","message":"revert asset"}
+        }),
+    );
+    let reverted_oid = cp2["source"]["hex"].as_str().unwrap().to_owned();
+
+    let candidate = service.call(
+        &repo,
+        "candidate.create",
+        json!({
+            "base": oid(&base),
+            "sources": [{"oid": oid(&reverted_oid), "retention_handle": cp2["retention_handle"]}],
+            "commit": {"name":"Candidate","email":"c@example.test","message":"publish lfs"}
+        }),
+    );
+    let cid = candidate["candidate_id"].as_str().unwrap();
+
+    // Publish over the trusted Unix socket; verify both v1 and v2 are confirmed upstream.
+    let published = service.call(
+        &repo,
+        "publish",
+        json!({"candidate_id": cid, "target": "refs/heads/main", "expected_old": oid(&base)}),
+    );
+    assert_eq!(published["outcome"], "applied");
+    assert_eq!(published["lfs"]["objects"], 2);
+    assert!(https_dir.join("assets").join(&v2_sha).is_file());
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), reverted_oid);
+    assert!(!published.to_string().contains(&token));
+    assert!(!published.to_string().contains("signature="));
+
+    service.stop();
+    drop(server);
+}

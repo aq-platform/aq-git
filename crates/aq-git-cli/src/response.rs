@@ -135,6 +135,12 @@ fn print_error(
         "retention_in_use" | "retention_released" => "retention inspect",
         "lfs_pointer_invalid" => "inspect or re-track the LFS pointer in the source tree",
         "lfs_pointer_inconsistent" => "ensure duplicate LFS objects declare identical byte lengths",
+        "lfs_object_unavailable" | "lfs_object_corrupt" => {
+            "restore verified LFS object bytes in central custody and replay the same operation ID"
+        }
+        "lfs_remote_denied" | "lfs_credentials_unavailable" | "lfs_grant_revoked" => {
+            "refresh or rotate the repository grant and replay the same operation ID"
+        }
         _ => "inspect capabilities and correct the request",
     };
     writeln!(stdout, "next: {next}")?;
