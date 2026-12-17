@@ -37,7 +37,8 @@ fn local_creator(record: &RetentionRecord, creation: &OperationRecord) -> bool {
             record.resource.as_str(),
             creation.payload["operation"].as_str()
         ),
-        ("candidate", Some("candidate.create"))
+        ("retained_commit", Some("repo.retain_commit"))
+            | ("candidate", Some("candidate.create"))
             | ("checkpoint", Some("workspace.checkpoint"))
             | ("transfer", Some("artifact.export"))
     );

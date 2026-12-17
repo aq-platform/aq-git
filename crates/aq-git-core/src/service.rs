@@ -92,6 +92,7 @@ impl RepositoryService {
         let default_ms = match request.operation.as_str() {
             "repo.sync"
             | aq_git_protocol::REPO_RETAIN_REF
+            | aq_git_protocol::REPO_RETAIN_COMMIT
             | "artifact.export"
             | "artifact.import"
             | "publish"
@@ -225,7 +226,10 @@ impl RepositoryService {
             r.repository_id.as_deref().unwrap_or("root"),
         );
         // retain_ref joins the sync flight first and takes these itself for its pin phase.
-        let joins_sync = matches!(r.operation.as_str(), "repo.sync" | REPO_RETAIN_REF);
+        let joins_sync = matches!(
+            r.operation.as_str(),
+            "repo.sync" | REPO_RETAIN_REF | aq_git_protocol::REPO_RETAIN_COMMIT
+        );
         let _mutation_guard = (!joins_sync)
             .then(|| crate::git::lock_with_deadline(&lock))
             .transpose()?;
@@ -378,8 +382,13 @@ impl RepositoryService {
                 "lfs_inventory_bytes":crate::repository::LFS_INVENTORY_MAX_BYTES,"lfs_pointer_bytes":crate::lfs::LFS_POINTER_MAX_BYTES,
                 "attribute_files_per_tree":crate::lfs::MAX_ATTRIBUTE_FILES,"attribute_file_bytes":crate::lfs::MAX_ATTRIBUTE_FILE_BYTES,
                 "artifact":self.artifact_limits().map(|v|serde_json::to_value(v).unwrap_or(Value::Null)).unwrap_or_else(|e|json!({"configuration_error":e.code}))},
+<<<<<<< HEAD
             "git":{"object_formats":["sha1"],"persistent_object_readers":true,"checkout_profile":"no_attributes_v1","metadata_attributes":["whitespace_diagnostics_v1","lfs_pointers_v1"],"feature_profiles":["no_attributes_v1","lfs_v1"],"lfs":{"pointer_discovery":true,"smudge":false,"fetch":false,"push":false},"checkpoint_author":true,"credential_profiles":true,"credential_profile_labels":credential_profile_labels,"credential_profile_config":credential_profile_config,"verification":git_verification,"process_limits":self.repositories.runner.limits(),
                 "unsupported_features":["shallow","partial","submodules","lfs_transfer","attributes","signing","pruning"]},
+=======
+            "git":{"object_formats":["sha1"],"persistent_object_readers":true,"checkout_profile":"no_attributes_v1","metadata_attributes":["whitespace_diagnostics_v1"],"checkpoint_author":true,"direct_submodules":"committed_declarations_v1","historical_child_retention":"authorized_commit_v1","credential_profiles":true,"credential_profile_labels":credential_profile_labels,"credential_profile_config":credential_profile_config,"verification":git_verification,"process_limits":self.repositories.runner.limits(),
+                "unsupported_features":["shallow","partial","submodules","lfs","attributes","signing","pruning"]},
+>>>>>>> refs/remotes/central/main
             "publication":{"target_prefixes":true,"update_modes":["fast_forward","replace"],"ref_delete":true,"rejection_classes":crate::publication::rejection::RejectionClass::ALL},
             "capability_tokens":[crate::publication::rejection::CLASSIFICATION_CAPABILITY],
             "direct_only_operations":["recovery.clear-fence"],"performance_acceptance":"not_certified"})

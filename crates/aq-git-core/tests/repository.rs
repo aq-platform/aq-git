@@ -380,3 +380,6 @@ fn failed_repository_reads_do_not_accumulate_gates_and_active_gate_stays_shared(
     );
     thread.join().unwrap();
 }
+
+#[path = "repository/submodules.rs"]
+mod submodules;

@@ -175,3 +175,52 @@ is null on a successful probe. `process` includes `processes`, `threads`,
 Git probe. These counts are snapshots, and `/proc` visibility can differ from
 the cgroup's scope. See [supervisor alerts](operations.md#process-health-and-supervisor-alerts)
 for sustained-health notifications.
+
+`submodules` is a read of direct gitlinks and committed declarations. Params are
+`{commit:OID}`; both `repository_id` and a positive
+`expected_binding_generation` are required. The result contains
+`repository_id`, `repository_identity`, `binding_generation`, the exact `commit`,
+`gitmodules_blob` (typed blob OID, or null for an ordinary repository), and
+`entries` sorted by literal destination. Each entry contains `path`, the exact
+gitlink `oid`, declaration `name`, and a `declaration` map with `path`, `url` and
+any committed optional settings. The query reads the selected commit from the
+parent pool, including retained branch heads and merge commits. Callers must
+query the actual retained head and the final merge commit rather than reusing
+metadata from an earlier input. It never resolves a child branch or reads child
+objects, so advancing child main cannot change a pin.
+
+Git parses the committed `.gitmodules` blob with `--no-includes`. Relative URLs
+are accepted as inert metadata. Missing/orphan declarations, duplicate keys or
+destinations, includes, unsupported config, unsafe update strategies, path
+escapes, overlapping destinations, ASCII case aliases and non-tree ancestors
+(including symlinks) fail with `invalid_submodules` and sanitized `details.path`
+and `details.reason`; errors do not echo URLs or commands. Destinations must be
+UTF-8 relative paths, at most 4096 bytes, without empty, dot, dot-dot or `.git`
+components, backslashes, colons, control characters, or trailing dots/spaces in
+components. Metadata is bounded to 64 KiB and the normal 64 KiB query response
+limit applies. No URL is contacted, no child command or update hook is run, and
+no recursive initialization occurs. Existing checkout/merge feature restrictions
+remain: this capability supplies metadata, not submodule checkout support.
+
+The server resolves registered child identity and eligibility separately. A
+read-only sibling association must retain the parent repository identity,
+generation, commit, `.gitmodules` blob, literal destination and gitlink OID,
+together with the independently authorized child project, repository, generation
+and `checkout_head` equal to that OID. A declaration grants no authority. This
+query introduces no new mutation, operation identity or receipt; existing
+registration and retention operations continue to own those boundaries.
+Capabilities advertise `submodules` and
+`git.direct_submodules = "committed_declarations_v1"`. Wire examples are in
+`protocol/v1/examples/submodules.request.json`, `submodules.response.json` and
+`errors/invalid_submodules.json`; the result contract is
+`protocol/v1/submodules.schema.json`. For a local CLI read, pass the request
+example with real registered IDs and OIDs:
+
+```sh
+aq-git --socket /runtime/aq-git.sock --input /tmp/submodules.request.json --json submodules
+```
+
+The disposable repository and CLI scenario fixtures exercise the parent-only
+success/failure contract locally; child project eligibility, real AQ clients,
+containers and multi-service sibling provisioning belong to the server's
+integration checks.

@@ -1,0 +1,148 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "repository_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "repository_identity": {
+      "type": "string",
+      "minLength": 1
+    },
+    "binding_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "const": "sha1"
+        },
+        "hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      },
+      "required": [
+        "algorithm",
+        "hex"
+      ]
+    },
+    "gitmodules_blob": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "algorithm": {
+              "const": "sha1"
+            },
+            "hex": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          },
+          "required": [
+            "algorithm",
+            "hex"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "oid": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "algorithm": {
+                "const": "sha1"
+              },
+              "hex": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              }
+            },
+            "required": [
+              "algorithm",
+              "hex"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "declaration": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "update": {
+                "type": "string"
+              },
+              "ignore": {
+                "type": "string"
+              },
+              "shallow": {
+                "type": "string"
+              },
+              "fetchrecursesubmodules": {
+                "type": "string"
+              },
+              "recommendshallow": {
+                "type": "string"
+              },
+              "active": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "url"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "oid",
+          "name",
+          "declaration"
+        ]
+      }
+    }
+  },
+  "required": [
+    "repository_id",
+    "repository_identity",
+    "binding_generation",
+    "commit",
+    "gitmodules_blob",
+    "entries"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Direct committed submodule metadata"
+}

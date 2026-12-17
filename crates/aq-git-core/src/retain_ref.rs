@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub const OPERATIONS: &[&str] = &[REPO_RETAIN_REF];
+mod commit;
+pub const OPERATIONS: &[&str] = &[REPO_RETAIN_REF, aq_git_protocol::REPO_RETAIN_COMMIT];
 /// Retention resource kind recorded on the handle.
 const RESOURCE: &str = "retained_ref";
 const OBSERVED: &str = "retained_ref_observed";
@@ -78,6 +79,9 @@ fn retained_ref_path(repo: &str, name: &str) -> String {
 
 impl RepositoryService {
     pub(crate) fn retain_ref_handle(&self, r: &Request) -> Result<Value> {
+        if r.operation == aq_git_protocol::REPO_RETAIN_COMMIT {
+            return self.retain_commit(r);
+        }
         let p: Params = serde_json::from_value(r.params.clone())?;
         aq_git_protocol::validate_ref(&p.name).map_err(|e| Error::new(e.code, e.message))?;
         if !p.name.starts_with("refs/heads/") {

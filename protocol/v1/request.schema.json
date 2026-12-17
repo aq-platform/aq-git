@@ -100,7 +100,8 @@
               "operation.reconcile",
               "operation.resolve",
               "retention.release",
-              "maintenance"
+              "maintenance",
+              "repo.retain_commit"
             ]
           }
         },
@@ -352,6 +353,38 @@
             "$ref": "operations.schema.json#/$defs/repo_observation"
           }
         }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "submodules"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/submodules"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "expected_binding_generation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        },
+        "required": [
+          "params",
+          "repository_id",
+          "expected_binding_generation"
+        ]
       }
     },
     {
@@ -977,6 +1010,28 @@
         "properties": {
           "params": {
             "$ref": "operations.schema.json#/$defs/recovery_clear_fence"
+          }
+        },
+        "required": [
+          "params"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "repo.retain_commit"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/repo_retain_commit"
           }
         },
         "required": [

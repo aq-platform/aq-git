@@ -1,0 +1,16 @@
+{
+  "protocol_version": 1,
+  "request_id": "repo.retain_commit-example",
+  "operation": "repo.retain_commit",
+  "params": {
+    "repository_identity": "child-project",
+    "commit": {
+      "algorithm": "sha1",
+      "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "ref": "refs/heads/main"
+  },
+  "repository_id": "11111111-1111-4111-8111-111111111111",
+  "operation_id": "33333333-3333-4333-8333-333333333333",
+  "expected_binding_generation": 1
+}

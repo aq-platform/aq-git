@@ -1,7 +1,7 @@
 use super::*;
 use std::io::Write;
 
-fn store(pool: &Path, kind: &str, bytes: &[u8]) -> String {
+pub(super) fn store(pool: &Path, kind: &str, bytes: &[u8]) -> String {
     let mut child = Command::new(crate::test_git::executable())
         .current_dir(pool)
         .args(["hash-object", "--literally", "-w", "-t", kind, "--stdin"])
@@ -15,7 +15,7 @@ fn store(pool: &Path, kind: &str, bytes: &[u8]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-fn fixture() -> (tempfile::TempDir, RepositoryManager, String) {
+pub(super) fn fixture() -> (tempfile::TempDir, RepositoryManager, String) {
     let t = tempfile::tempdir().unwrap();
     let m = RepositoryManager::new(
         Arc::new(StateRoot::open(t.path().join("state")).unwrap()),
@@ -31,7 +31,7 @@ fn fixture() -> (tempfile::TempDir, RepositoryManager, String) {
     (t, m, id)
 }
 
-fn entry(mode: &str, name: &[u8], object: &str) -> Vec<u8> {
+pub(super) fn entry(mode: &str, name: &[u8], object: &str) -> Vec<u8> {
     let mut out = format!("{mode} ").into_bytes();
     out.extend(name);
     out.push(0);
