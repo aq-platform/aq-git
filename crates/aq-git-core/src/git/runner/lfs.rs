@@ -109,6 +109,16 @@ impl GitRunner {
         // Git LFS invokes Git by basename. Delegate only the commands used by the
         // pinned client. For fetch, ls-tree accepts the selected exact commit only.
         let command = bin.join("git");
+        // The bound credential cannot change during one run. After the client
+        // rejects it once, refuse further fills so an upstream 401 fails fast
+        // instead of resending the same credential until the deadline.
+        let rejected = sandbox.join("credential-rejected");
+        let rejected = rejected.to_str().ok_or_else(|| {
+            Error::new(
+                "invalid_configuration",
+                "Git LFS requires a UTF-8 sandbox path",
+            )
+        })?;
         let ls_tree_arm = if fetch_selection.is_some() {
             format!(
                 r#"    ls-tree)
@@ -130,13 +140,21 @@ while [ "$1" = -c ]; do
     case "$2" in filter.lfs.*) shift 2;; *) exit 1;; esac
 done
 case "$1" in
-{ls_tree_arm}    version|--version|rev-parse|config|credential|symbolic-ref|show|remote)
+{ls_tree_arm}    credential)
+        case "$2" in
+            reject) : > '{rejected}'; exit 0;;
+            fill) [ -e '{rejected}' ] && exit 1;;
+        esac
+        exec "$git" "$@"
+        ;;
+    version|--version|rev-parse|config|symbolic-ref|show|remote)
         exec "$git" "$@"
         ;;
     *) exit 1;;
 esac
 "#,
                 git.replace('\'', "'\\''"),
+                rejected = rejected.replace('\'', "'\\''"),
             ),
         )?;
         fs::set_permissions(&command, fs::Permissions::from_mode(0o700))?;
@@ -183,6 +201,7 @@ esac
         } else if diagnostic.contains("Authorization error")
             || diagnostic.contains("Authentication required")
             || diagnostic.contains("could not read Username")
+            || diagnostic.contains("credential fill")
         {
             (
                 "lfs_remote_denied",
@@ -268,6 +287,7 @@ fn classify_push_error(stderr: &[u8]) -> Error {
         || diagnostic.contains("authentication required")
         || diagnostic.contains("could not read username")
         || diagnostic.contains("could not read password")
+        || diagnostic.contains("credential fill")
         || diagnostic.contains("access denied")
         || diagnostic.contains("forbidden")
         || diagnostic.contains("401")

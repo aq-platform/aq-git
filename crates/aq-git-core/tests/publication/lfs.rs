@@ -520,7 +520,7 @@ fn lfs_official_client_publish_protected_history_fresh_clone_and_code_only() {
         ),
         pointer_oid_before
     );
-    let (_, code_checkout) = f.fresh_clone("main");
+    let (_code_clone, code_checkout) = f.fresh_clone("main");
     assert_eq!(
         fs::read_to_string(code_checkout.join("README.md")).unwrap(),
         "code-only change\n"
@@ -949,7 +949,7 @@ fn lfs_official_client_publish_pr_branch_updates_recheck_and_reconcile() {
     );
 
     // 2. Fresh PR-head checkout reads the edited asset BEFORE merge.
-    let (_, pr_checkout) = f.fresh_clone("aq/task-lfs-pr");
+    let (_pr_clone, pr_checkout) = f.fresh_clone("aq/task-lfs-pr");
     f.verify_checkout_asset(
         &pr_checkout,
         &f.edited,
