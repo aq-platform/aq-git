@@ -410,3 +410,66 @@ fn whitespace_attributes_preserve_checkout_bytes_and_checkpoint() {
         attributes
     );
 }
+
+#[test]
+fn lfs_pointers_preserve_exact_bytes_across_workspace_checkout_and_checkpoint() {
+    let mut f = Fixture::new();
+    let attributes = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1048576\n",
+        "a".repeat(64)
+    );
+    std::fs::create_dir_all(f.source.join("design")).unwrap();
+    std::fs::write(f.source.join("design/.gitattributes"), attributes).unwrap();
+    std::fs::write(f.source.join("design/brand logo.bin"), &pointer).unwrap();
+    git(&f.source, &["add", "."]);
+    git(&f.source, &["commit", "-m", "lfs pointer"]);
+    git(&f.source, &["push", f.remote.to_str().unwrap(), "main"]);
+    f.base = git(&f.source, &["rev-parse", "HEAD"]);
+    success(
+        &f.service,
+        request(
+            &f.repository,
+            "repo.sync",
+            json!({"refs": ["refs/heads/main"]}),
+        ),
+    );
+    let w = f.create_workspace();
+    let path = Path::new(w["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(path.join("design/brand logo.bin")).unwrap(),
+        pointer
+    );
+    let pointer_2 = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 2048\n",
+        "b".repeat(64)
+    );
+    std::fs::write(path.join("design/next.bin"), &pointer_2).unwrap();
+    let cp = success(
+        &f.service,
+        request(
+            &f.repository,
+            "workspace.checkpoint",
+            json!({
+                "workspace_id": w["workspace_id"],
+                "expected_generation": 1,
+                "expected_head": oid(&f.base),
+                "quiescent": true,
+                "mode": "all",
+                "commit": {"name": "Agent", "email": "a@example.test", "message": "add lfs pointer"}
+            }),
+        ),
+    );
+    let inv = success(
+        &f.service,
+        request(
+            &f.repository,
+            aq_git_protocol::LFS_INVENTORY,
+            json!({"commit": cp["source"]}),
+        ),
+    );
+    assert_eq!(
+        inv["totals"],
+        json!({"entries": 2, "unique_objects": 2, "unique_bytes": 1050624})
+    );
+}

@@ -1,0 +1,19 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs-unsupported-filter-example",
+  "ok": false,
+  "error": {
+    "code": "unsupported_feature",
+    "message": "unsupported filter attribute 'filter=custom'",
+    "details": {
+      "reason": "unsupported_filter",
+      "attribute": "filter",
+      "value": "custom",
+      "path": {
+        "encoding": "utf8",
+        "value": ".gitattributes"
+      }
+    },
+    "retry": "manual"
+  }
+}

@@ -163,6 +163,8 @@ pub struct GitRunner {
     pub(crate) limits: GitLimits,
     pub(crate) counters: Arc<Counters>,
     initial_identity: Option<ExecutableIdentity>,
+    git_config_arguments: bool,
+    lfs_parser: Option<Arc<GitRunner>>,
     use_pidfd: bool,
     spawn_helper: Option<SpawnHelper>,
 }
@@ -171,14 +173,76 @@ impl GitRunner {
         Self::with_limits(git, GitLimits::default())
     }
     pub fn with_limits(git: PathBuf, limits: GitLimits) -> Self {
+        let lfs_path = git
+            .parent()
+            .unwrap_or(Path::new("/usr/bin"))
+            .join("git-lfs");
+        let mut runner = Self::for_program(git, limits.clone(), true);
+        let mut parser = Self::for_program(lfs_path, limits, false);
+        parser.counters = runner.counters.clone();
+        runner.lfs_parser = Some(Arc::new(parser));
+        runner
+    }
+    fn for_program(git: PathBuf, limits: GitLimits, git_config_arguments: bool) -> Self {
         let initial_identity = ExecutableIdentity::read(&git).ok();
         Self {
             git,
             limits,
             initial_identity,
+            git_config_arguments,
+            lfs_parser: None,
             use_pidfd: true,
             spawn_helper: None,
             counters: Arc::new(Counters::default()),
+        }
+    }
+    /// Select the trusted official client independently of repository configuration.
+    /// Ordinary repositories never require this executable to be present.
+    pub fn with_lfs_executable(mut self, path: PathBuf) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(Error::new(
+                "invalid_configuration",
+                "Git LFS executable must be absolute",
+            ));
+        }
+        let mut parser = Self::for_program(path, self.limits.clone(), false);
+        parser.counters = self.counters.clone();
+        parser.spawn_helper = self.spawn_helper.clone();
+        self.lfs_parser = Some(Arc::new(parser));
+        Ok(self)
+    }
+    pub(crate) fn check_lfs_pointer(&self, bytes: &[u8]) -> Result<bool> {
+        let parser = self.lfs_parser.as_ref().ok_or_else(|| {
+            Error::new(
+                "unsupported_feature",
+                "Configure the official Git LFS pointer parser",
+            )
+        })?;
+        parser.ensure_executable_unchanged().map_err(|_| {
+            Error::new("unsupported_feature", "Official Git LFS client unavailable or changed; configure its absolute path and restart")
+                .details(serde_json::json!({"reason":"lfs_client_unavailable"}))
+        })?;
+        // No repository configuration, hooks, endpoint, working tree or remote is
+        // consulted. Only bounded pointer bytes reach the official parser.
+        let output = parser.run_with(
+            Path::new("/"),
+            &[
+                "pointer".into(),
+                "--check".into(),
+                "--strict".into(),
+                "--stdin".into(),
+            ],
+            bytes,
+            &[],
+            self.limits.timeout,
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1 | 2) => Ok(false),
+            _ => Err(Error::new(
+                "git_failed",
+                "Official Git LFS pointer validation failed",
+            )),
         }
     }
     pub(crate) fn ensure_executable_unchanged(&self) -> Result<()> {
@@ -218,6 +282,9 @@ impl GitRunner {
         }
         let identity = ExecutableIdentity::read(&path)
             .map_err(|_| Error::new("git_spawn", "spawn helper is unavailable"))?;
+        if let Some(parser) = self.lfs_parser.take() {
+            self.lfs_parser = Some(Arc::new((*parser).clone().with_spawn_helper(path.clone())?));
+        }
         self.spawn_helper = Some(SpawnHelper { path, identity });
         Ok(self)
     }
@@ -284,7 +351,11 @@ impl GitRunner {
             }
             command
         };
-        environment::configure(&mut command);
+        if self.git_config_arguments {
+            environment::configure(&mut command);
+        } else {
+            environment::configure_environment(&mut command);
+        }
         command.args(args).process_group(0);
         Ok(PreparedCommand {
             command,

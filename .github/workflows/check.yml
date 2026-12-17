@@ -20,13 +20,25 @@ jobs:
       - name: Check integration test binaries
         run: python3 scripts/build-budget.py
       - name: Install remote fixture dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssh-server openssl python3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssh-server openssl python3 curl ca-certificates
+      - name: Install verified pinned Git clients
+        uses: ./.github/actions/setup-git-clients
       - name: Tool versions
         run: |
           rustc --version
           git --version
+          git-lfs version
+          git lfs version
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Official Git LFS client pointer tests
+        run: |
+          set -euo pipefail
+          command -v git >/dev/null
+          command -v git-lfs >/dev/null
+          output="$(cargo test -p aq-git-core --test repository --locked lfs_official_client)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
       - run: scripts/check-all
       - run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'

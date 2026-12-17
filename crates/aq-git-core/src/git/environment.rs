@@ -1,6 +1,6 @@
 use std::process::Command;
 /// A deliberately small local-only profile. Remote credential profiles are separate capabilities.
-pub fn configure(command: &mut Command) {
+pub(crate) fn configure_environment(command: &mut Command) {
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -16,8 +16,12 @@ pub fn configure(command: &mut Command) {
         .env("GIT_GRAFT_FILE", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_CONFIG_COUNT", "0");
+}
+pub fn configure(command: &mut Command) {
+    configure_environment(command);
     for config in [
         "core.hooksPath=/dev/null",
+        "core.attributesFile=/dev/null",
         "core.fsmonitor=false",
         "gc.auto=0",
         "pack.threads=2",
@@ -28,6 +32,12 @@ pub fn configure(command: &mut Command) {
         "core.fsync=objects,reference",
         "core.fsyncMethod=fsync",
         "protocol.ext.allow=never",
+        "filter.lfs.process=",
+        "filter.lfs.clean=",
+        "filter.lfs.smudge=",
+        "filter.lfs.required=false",
+        "merge.lfs.driver=",
+        "merge.lfs.recursive=binary",
         "credential.helper=",
         "core.askPass=",
         "core.pager=cat",

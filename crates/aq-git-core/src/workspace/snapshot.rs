@@ -159,7 +159,7 @@ impl RepositoryService {
             ],
             &identity,
         )?);
-        self.validate_tree_at(&w.path, &snapshot)?;
+        self.validate_tree_at(&w.repository_id, &w.path, &snapshot)?;
 
         Ok((tree, snapshot))
     }

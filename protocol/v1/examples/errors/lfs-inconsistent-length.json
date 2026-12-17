@@ -1,0 +1,19 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs-inconsistent-length-example",
+  "ok": false,
+  "error": {
+    "code": "lfs_pointer_inconsistent",
+    "message": "LFS pointers for the same SHA-256 declare conflicting byte lengths",
+    "details": {
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "expected_size": 1048576,
+      "found_size": 2048,
+      "path": {
+        "encoding": "utf8",
+        "value": "design/duplicate.bin"
+      }
+    },
+    "retry": "manual"
+  }
+}

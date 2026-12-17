@@ -159,7 +159,7 @@ impl CheckpointOperation<'_> {
                 "assignment base is not ancestor of source",
             ));
         }
-        self.service.validate_tree_at(&w.path, &source)?;
+        self.service.validate_tree_at(self.repo, &w.path, &source)?;
         let source_tree = self.commit_tree(w, &source)?;
         let c = CheckpointRecord {
             index_tree_before,
@@ -256,7 +256,8 @@ impl CheckpointOperation<'_> {
     fn retain_source(&self, w: &WorkspaceRecord, checkpoint: &CheckpointRecord) -> Result<()> {
         let op = self.op;
         let repo = self.repo;
-        self.service.validate_tree_at(&w.path, &checkpoint.source)?;
+        self.service
+            .validate_tree_at(repo, &w.path, &checkpoint.source)?;
         // Transfer the private source closure into the node pool before retention acknowledgement.
         self.service.repositories.git(
             repo,

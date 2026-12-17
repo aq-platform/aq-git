@@ -51,6 +51,8 @@ pub(super) fn exit_code(response: &Response) -> i32 {
         | "artifact_invalid"
         | "unsupported_protocol"
         | "unsupported_feature"
+        | "lfs_pointer_invalid"
+        | "lfs_pointer_inconsistent"
         | "state_incompatible"
         | "unsupported_state_format" => 2,
         "operation_indeterminate" => 5,
@@ -131,6 +133,8 @@ fn print_error(
         "object_unavailable" | "prerequisite_missing" => "repo sync or artifact import",
         "workspace_changed" | "workspace_dirty" => "workspace inspect",
         "retention_in_use" | "retention_released" => "retention inspect",
+        "lfs_pointer_invalid" => "inspect or re-track the LFS pointer in the source tree",
+        "lfs_pointer_inconsistent" => "ensure duplicate LFS objects declare identical byte lengths",
         _ => "inspect capabilities and correct the request",
     };
     writeln!(stdout, "next: {next}")?;

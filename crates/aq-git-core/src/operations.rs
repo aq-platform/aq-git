@@ -131,76 +131,64 @@ impl RepositoryService {
             )),
         }
     }
+    fn run_git_at(&self, path: &Path, args: &[String], stdin: &[u8]) -> Result<Vec<u8>> {
+        let output = self.repositories.runner.run_with(
+            path,
+            args,
+            stdin,
+            &[],
+            self.repositories.runner.limits.timeout,
+        )?;
+        if !output.status.success() {
+            return Err(Error::new("git_failed", "Git operation failed")
+                .details(json!({"exit_code": output.status.code()})));
+        }
+        Ok(output.stdout)
+    }
     pub(crate) fn validate_tree_features(&self, repo: &str, commit: &str) -> Result<()> {
-        self.validate_tree_at(&self.repositories.pool_path(repo), commit)
-    }
-    pub(crate) fn validate_tree_at(&self, path: &Path, commit: &str) -> Result<()> {
-        validate_tree_with(&mut |args| self.git_at(path, args), commit)
-    }
-}
-
-/// Feature-profile check of one commit's tree (submodules, attributes metadata).
-/// `git` runs one Git command in the repository under inspection, so the same
-/// rules apply to the pool, an import quarantine and a push quarantine.
-pub(crate) fn validate_tree_with(
-    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
-    commit: &str,
-) -> Result<()> {
-    let entries = git(vec!["ls-tree".into(), "-rz".into(), commit.into()])?;
-    let mut attribute_files = 0;
-    for entry in entries.split(|x| *x == 0).filter(|x| !x.is_empty()) {
-        if entry.starts_with(b"160000 ") {
-            return Err(Error::new(
-                "unsupported_feature",
-                "submodules are not supported",
-            ));
-        }
-        let Some(tab) = entry.iter().position(|x| *x == b'\t') else {
-            return Err(Error::new("git_failed", "malformed tree output"));
+        let allow_lfs = self.repositories.binding_unfenced(repo)?.allow_lfs();
+        let pool = self.repositories.pool_path(repo);
+        let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(&pool, args, stdin);
+        let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
+            self.repositories.read_blob(repo, oid, limit)
         };
-        let entry_path = &entry[tab + 1..];
-        if entry_path.rsplit(|x| *x == b'/').next() == Some(b".gitattributes".as_slice()) {
-            attribute_files += 1;
-            validate_attribute_file(git, &entry[..tab], attribute_files)?;
-        }
+        crate::lfs::inspect_tree(
+            &pool,
+            commit,
+            allow_lfs,
+            &self.repositories.runner,
+            &mut git_run,
+            &mut read_blob,
+        )?;
+        Ok(())
     }
-    Ok(())
-}
-
-fn validate_attribute_file(
-    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
-    header: &[u8],
-    attribute_files: usize,
-) -> Result<()> {
-    let header = std::str::from_utf8(header)
-        .map_err(|_| Error::new("git_failed", "malformed tree entry"))?;
-    let fields: Vec<_> = header.split_ascii_whitespace().collect();
-    let blob = matches!(fields.as_slice(), ["100644" | "100755", "blob", _]);
-    if attribute_files > 32 || !blob {
-        return Err(Error::new(
-            "unsupported_feature",
-            "unsupported attributes metadata",
-        ));
+    pub(crate) fn validate_tree_at(&self, repo: &str, path: &Path, commit: &str) -> Result<()> {
+        let allow_lfs = self.repositories.binding_unfenced(repo)?.allow_lfs();
+        let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(path, args, stdin);
+        let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
+            let size = self.run_git_at(path, &["cat-file".into(), "-s".into(), oid.into()], &[])?;
+            if std::str::from_utf8(&size)
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_none_or(|n| n > limit)
+            {
+                return Err(Error::new(
+                    "limit_exceeded",
+                    "Object exceeds metadata budget",
+                ));
+            }
+            self.run_git_at(path, &["cat-file".into(), "blob".into(), oid.into()], &[])
+        };
+        crate::lfs::inspect_tree(
+            path,
+            commit,
+            allow_lfs,
+            &self.repositories.runner,
+            &mut git_run,
+            &mut read_blob,
+        )?;
+        Ok(())
     }
-    let size = git(vec!["cat-file".into(), "-s".into(), fields[2].into()])?;
-    if std::str::from_utf8(&size)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .is_none_or(|n| n > 65_536)
-    {
-        return Err(Error::new(
-            "unsupported_feature",
-            "attributes metadata too large",
-        ));
-    }
-    let body = git(vec!["cat-file".into(), "blob".into(), fields[2].into()])?;
-    if !crate::metadata_attributes::whitespace_only(&body) {
-        return Err(Error::new(
-            "unsupported_feature",
-            "only whitespace-diagnostic attributes are enabled; checkout/merge attributes are unsupported",
-        ));
-    }
-    Ok(())
 }
 
 // Harden all existing pool object files as well as new writes. Borrowed/local objects

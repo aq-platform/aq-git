@@ -2,6 +2,7 @@ mod batch;
 mod objects;
 mod patches;
 use super::*;
+pub use crate::lfs::LFS_INVENTORY_MAX_BYTES;
 pub use objects::BLOB_MAX_BYTES;
 pub use patches::{DIFF_PATCH_MAX_BYTES, DIFF_PATCH_MAX_PATHS, DIFF_PATCH_PATH_BYTES};
 fn make_cache_room(cache: &mut Cache, size: usize) {
@@ -48,6 +49,7 @@ fn validate_query_options(r: &Request) -> Result<()> {
             &["base", "target", "paths", "selection_sha256", "max_bytes"]
         }
         "blob" => &["commit", "path", "max_bytes"],
+        aq_git_protocol::LFS_INVENTORY => &["commit"],
         "contains" => &["ancestor", "descendant"],
         "batch" | "query.batch" => &["items"],
         _ => return Err(Error::new("invalid_request", "Unknown exact query")),
@@ -71,6 +73,16 @@ fn validate_query_options(r: &Request) -> Result<()> {
     Ok(())
 }
 impl RepositoryManager {
+    /// Read bounded pointer/attribute bytes without exposing the persistent reader pool.
+    pub(crate) fn read_blob(&self, repo: &str, oid: &str, limit: usize) -> Result<Vec<u8>> {
+        let (kind, bytes) = self
+            .readers
+            .object(&self.runner, &self.pool_path(repo), oid, limit)?;
+        if kind != "blob" {
+            return Err(Error::new("git_failed", "Expected blob object"));
+        }
+        Ok(bytes)
+    }
     pub fn invalidate(&self, repo: &str) {
         let prefix = format!("{repo}:");
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,13 +158,25 @@ impl RepositoryManager {
             }
         };
         let serialized_len = serde_json::to_vec(&value)?.len();
-        if serialized_len > 65536 {
+        let max_response = if r.operation == aq_git_protocol::LFS_INVENTORY {
+            LFS_INVENTORY_MAX_BYTES
+        } else {
+            65536
+        };
+        if serialized_len > max_response {
             return Err(Error::new(
                 "limit_exceeded",
-                "Exact query response exceeds 64 KiB",
-            ));
+                if r.operation == aq_git_protocol::LFS_INVENTORY {
+                    "LFS inventory response exceeds limit"
+                } else {
+                    "Exact query response exceeds 64 KiB"
+                },
+            )
+            .details(json!({"max_bytes": max_response})));
         }
-        self.remember(key, (value.clone(), serialized_len), None);
+        if serialized_len <= 65536 {
+            self.remember(key, (value.clone(), serialized_len), None);
+        }
         *lease = Some(Ok(value.clone()));
         Ok(value)
     }
