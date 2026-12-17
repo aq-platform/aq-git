@@ -50,7 +50,7 @@ Responses contain `protocol_version`, `request_id`, `ok`, and exactly one of `re
 | `workspace.snapshot` | `{workspace_id,expected_generation,expected_head,quiescent:true}`; writes `ROOT/artifacts/<artifact_handle>/snapshot.bundle` (ref `refs/aq-git/snapshot`, prerequisite = workspace base) holding tracked edits plus untracked non-ignored files, and returns `{artifact_handle,bundle,base,head,snapshot,tree,prerequisites,bundle_size,bundle_sha256}`. HEAD, index and refs are untouched. The commit identity/date/message are fixed and packing is single-threaded, so an unchanged tree on unchanged object storage yields the same digest. Unsupported tree content (submodules, `.gitattributes`) is refused |
 | `artifact.export` | `{source,base,retention_handle,confirmed_prerequisites?:[OID],reference_only?:bool,caller_correlation?:value}` |
 | `artifact.import` | `{artifact_handle}`; a previously staged manifest/bundle handle |
-| `candidate.create` | `{base,sources:[{oid,retention_handle}],commit:{name,email,message},merge_profile?:"git-ort-v1",supersedes?:UUID}`; up to 64 frozen ordered sources |
+| `candidate.create` | `{base,sources:[{oid,retention_handle}],commit:{name,email,message},merge_profile?:"git-ort-v1",supersedes?:UUID,pin_update?:{...}}`; up to 64 frozen ordered sources; `pin_update` is the one authorized submodule pin transition described under "Protected gitlinks" |
 | `candidate.show` | `{candidate_id}`; returns ready/conflicted state and frozen evidence |
 | `publish` | `{candidate_id,target,expected_old,update?:"fast_forward"|"replace"}`; ready retained candidate, configured central branch or prefix-scoped branch, explicit typed old OID (forty zeroes requires an absent branch); `replace` only for prefix-scoped branches |
 | `ref.delete` | `{ref,expected_old:OID|null,remote:bool}`; central mode only. Deletes a branch under an `allowed_target_prefixes` namespace after its pull request merges or closes, or (locally only, `remote:false`) a try ref `refs/heads/aq-try/<attempt-id>`; exact `allowed_targets` and `allowed_refs` are refused with `unsupported_feature` before any Git runs |
@@ -96,7 +96,7 @@ response limits.
 
 The administrator selects the official client with `--git-lfs-executable /absolute/path/to/git-lfs`; library callers use `GitRunner::with_lfs_executable`. The default is `git-lfs` beside the selected Git executable. Pointer validation runs from `/` with a scrubbed environment and the existing child, memory, I/O and request deadline limits. Repository config cannot select this executable. Missing or replaced clients return `unsupported_feature` with reason `lfs_client_unavailable`; ordinary repositories do not require Git LFS. Textual size-zero pointers are noncanonical according to the official parser. This inventory profile requires explicit nonempty v1 pointer blobs.
 
-Candidate IDs equal their creation operation IDs. `ready` results expose `candidate`, `clean_prefix`, `retention_handle`, Git version, profile and frozen sources. `conflicted` results expose a null candidate, zero-based `conflict_step`, retained clean prefix and bounded paths encoded as `{encoding:"hex",value}`. Conflict paths are capped at 10,000 entries and 1 MiB of encoded path data; `conflict_paths_truncated` and `conflict_path_count` disclose omissions and the number observed. A conflict is an operation result, and cannot be published. New source order or repair requires a new operation ID. The `no_attributes_v1` checkout profile refuses checkout/merge attributes, gitlinks and unsupported checkout features rather than changing their semantics. `.gitattributes` files containing only comments, built-in `whitespace=` diagnostic flags, and (unless `feature_profile` is explicitly `"no_attributes_v1"`) canonical LFS attribute rules (`filter=lfs`, `diff=lfs`, `merge=lfs`, `-text`, `!text`, `text`, and filter/diff/merge negation) are preserved byte-for-byte without running clean/smudge filters; capabilities advertise `metadata_attributes: ["whitespace_diagnostics_v1","lfs_pointers_v1"]`. Arbitrary filters, `text=auto`, `eol=`, encodings, custom diff/merge drivers, `.lfsconfig`, and attribute macros remain refused. Attribute metadata is bounded to 32 regular files of 64 KiB each per tree.
+Candidate IDs equal their creation operation IDs. `ready` results expose `candidate`, `clean_prefix`, `retention_handle`, Git version, profile and frozen sources. `conflicted` results expose a null candidate, zero-based `conflict_step`, retained clean prefix and bounded paths encoded as `{encoding:"hex",value}`. Conflict paths are capped at 10,000 entries and 1 MiB of encoded path data; `conflict_paths_truncated` and `conflict_path_count` disclose omissions and the number observed. A conflict is an operation result, and cannot be published. New source order or repair requires a new operation ID. Parent workspaces leave direct gitlinks unpopulated and validate them against committed `.gitmodules` declarations. Write paths enforce the [gitlink protection rules](#protected-gitlinks-gitgitlink_protection--authorized_pin_update_v1). Gitlinks without matching declarations fail with `invalid_submodules`. `workspace.snapshot` and child retention (`repo.retain_commit`) refuse gitlinks. `.gitattributes` files containing only comments, built-in `whitespace=` diagnostic flags, and (unless `feature_profile` is explicitly `"no_attributes_v1"`) canonical LFS attribute rules (`filter=lfs`, `diff=lfs`, `merge=lfs`, `-text`, `!text`, `text`, and filter/diff/merge negation) are preserved byte-for-byte without running clean/smudge filters; capabilities advertise `metadata_attributes: ["whitespace_diagnostics_v1","lfs_pointers_v1"]`. Arbitrary filters, `text=auto`, `eol=`, encodings, custom diff/merge drivers, `.lfsconfig`, and attribute macros remain refused. Attribute metadata is bounded to 32 regular files of 64 KiB each per tree.
 
 Publication outcomes are `applied`, `already_present`, `rejected`, and an `operation_indeterminate` error for unknown dispatched outcomes. Only parsed successful target-update output creates `applied`. Up-to-date or containment observations produce `already_present`, with a timestamp and no causation claim. Missing acknowledgement blocks the target, retains the candidate, and never causes automatic re-push. Reconciliation observes current presence; an unchanged old target preserves uncertainty. Audited resolution preserves historical ambiguity and permits a separately identified later operation.
 
@@ -226,3 +226,93 @@ The disposable repository and CLI scenario fixtures exercise the parent-only
 success/failure contract locally; child project eligibility, real AQ clients,
 containers and multi-service sibling provisioning belong to the server's
 integration checks.
+
+### Protected gitlinks (`git.gitlink_protection = "authorized_pin_update_v1"`)
+
+Ordinary work never changes a committed pin (mode `160000` entry) or the root
+`.gitmodules` entry. Deleting a pin, replacing it with a file or directory,
+moving it, adding a gitlink or declaration, or changing the metadata blob is
+refused with `gitlink_protected`. `details` holds `commit`, `path`, `reason`
+(`pin_moved`, `pin_added`, `pin_deleted`, `pin_replaced`, `metadata_changed`,
+`metadata_added`, `metadata_deleted` or `pin_not_updated`) and the `expected`
+and `actual` OIDs. Declaration contents and URLs are never echoed. The check
+compares trees with `git diff-tree` in the parent repository only. It never
+opens a child repository, resolves child main, contacts a declared URL or runs
+an update command.
+
+Two rules apply. First, every new commit must keep the link state of one of its
+parents; a new root commit carries none. Commits are inspected parents first, so
+an intermediate tamper is refused, and reported, even when a later commit
+reverts it. A merge with main may take main's link state. Second, the final tree
+must keep the link state of the authorized base. The history rule also catches
+gitlinks added and removed between two trees with no submodules. At most 10,000
+new commits are inspected per ref (`limit_exceeded` beyond that). Enforcement points:
+
+| Path | Authorized base | Refusal |
+|---|---|---|
+| Git smart-HTTP push (`pre-receive`) of the task branch or try ref | grant `AQ-Base`, or current `refs/heads/main` after a merge with main | push rejected in Git's quarantine; no object or ref change |
+| `workspace.checkpoint` | workspace base | no checkpoint, no retention; workspace HEAD and index stay as submitted |
+| `artifact.import` | manifest base | no import receipt |
+| `candidate.create` sources | every source commit not in the base | no candidate record |
+| `candidate.create` result (merge-time drift) | candidate base | operation fails; the retained clean prefix remains inspectable |
+| `publish` of an ordinary candidate | exact `expected_old` (candidate base for creation or `replace`) | no publication record, no push |
+| `publish` of a pin-update candidate | exact observed head under the lease (candidate base for creation) | no push |
+| `publish` of a `source_ref` task branch | exact `expected_old`, else local main | no publication record, no push |
+
+`candidate.create` accepts one trusted exception as `pin_update`:
+`{parent_repository_id, parent_commit, modules_blob_oid, path, old_oid,
+child_repository_id, child_binding_generation, delivered_oid,
+delivery_receipt_id}`. All nine fields are part of the operation payload, so a
+replay with any differing field is an `idempotency_conflict`. Before any
+candidate state is written, the service proves the following:
+
+- `parent_repository_id` is the request repository.
+- `parent_commit` is the candidate `base`.
+- The base's committed `.gitmodules` blob is `modules_blob_oid`.
+- `path` is a declared direct gitlink whose exact OID is `old_oid` (otherwise
+  `pin_conflict`, with `details.expected_old` and `details.actual`).
+- The child repository is registered at `child_binding_generation` (otherwise
+  `binding_conflict`).
+- `delivery_receipt_id` is a completed `repo.retain_commit` operation of that
+  child repository, generation and `delivered_oid`, and its retention handle is
+  still active.
+
+A missing, foreign, released or self-made receipt is `pin_update_denied` with
+`details.reason` (`receipt_not_found`, `receipt_untrusted`,
+`receipt_mismatch`, `receipt_released`, `metadata_mismatch`,
+`path_not_declared`, `parent_commit_mismatch`, `parent_repository_mismatch`,
+`child_not_registered` or `child_is_parent`). A worker-supplied value never
+substitutes for these records.
+
+The sources are merged first and must keep the base's links. The service then
+records phase `authorized` and writes one trusted commit on the clean prefix
+whose tree differs only by `path: old_oid -> delivered_oid`. That commit is
+retained as `refs/aq-git/candidates/<id>/pin`, and the phase becomes
+`applied`. If an attempt is interrupted after the delivery is proven but before
+the trusted tree is written, replaying the same operation ID rechecks the
+receipt and the actual old pin. It then writes the same deterministic commit
+exactly once. If the receipt was released meanwhile, the replay is refused. The
+candidate result echoes `pin_update`; the final candidate must differ from the
+base by exactly that one transition.
+
+Before dispatch, `publish` re-proves the receipt and compares the candidate with
+the observed head under the exact `expected_old` lease. A target whose pin is no
+longer `old_oid` returns `pin_conflict`.
+When the remote target moved, the `target_moved` rejection carries
+`expected_old`, and for a pin-update candidate also `divergent_pin`:
+`{path, expected_old, observed, delivered}`. The candidate and both child
+receipts (original A and delivered C) stay retained. Uncertain dispatch follows
+the normal `operation.reconcile` rules and is never re-pushed. The child
+repository is never pushed or republished by these operations.
+
+Runnable wire fixtures include `candidate-create-pin-update.request.json` and
+`.response.json` (scoped change), `candidate-create-pin-update-untrusted.request.json`
+and `errors/pin_update_denied.json` (denial),
+`errors/pin_conflict.json` and `publish-pin-update-target-moved.response.json`
+(stale comparison), `operation-reconcile-pin-update.response.json`
+(reconciliation) and `errors/gitlink_protected.json`. The core
+`publication` test binary drives them against disposable parent and child
+projects, and the CLI `process` binary covers forged, reverted and metadata
+pushes through the real `pre-receive` hook. Server-side sibling provisioning,
+`checkout_head` equality of read-only siblings and multi-service delivery stay
+in the server's integration checks.

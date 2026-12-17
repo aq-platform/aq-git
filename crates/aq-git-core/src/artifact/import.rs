@@ -292,9 +292,19 @@ impl Incoming<'_> {
                 "base is not ancestor of source",
             ));
         }
+        self.protect_source_at(&pool)?;
         self.service
-            .validate_tree_features(repo, &manifest.source.hex)?;
-        Ok(())
+            .validate_parent_tree_features(repo, &manifest.source.hex)
+    }
+    pub(super) fn protect_source_at(&self, path: &Path) -> Result<()> {
+        let manifest = &self.manifest;
+        let base = vec![manifest.base.hex.clone()];
+        crate::gitlinks::protect(
+            &mut |args| self.service.git_at(path, args),
+            &manifest.source.hex,
+            &base,
+            &base,
+        )
     }
     fn write_receipt(
         self,

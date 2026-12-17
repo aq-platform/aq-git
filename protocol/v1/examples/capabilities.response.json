@@ -43,11 +43,13 @@
       "retention.release",
       "repo.cache-evict",
       "maintenance",
-      "recovery.clear-fence"
+      "recovery.clear-fence",
+      "repo.retain_commit"
     ],
     "git": {
       "checkpoint_author": true,
       "direct_submodules": "committed_declarations_v1",
+      "gitlink_protection": "authorized_pin_update_v1",
       "feature_profiles": [
         "no_attributes_v1",
         "lfs_v1"

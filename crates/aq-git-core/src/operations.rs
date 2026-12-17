@@ -146,6 +146,12 @@ impl RepositoryService {
         Ok(output.stdout)
     }
     pub(crate) fn validate_tree_features(&self, repo: &str, commit: &str) -> Result<()> {
+        self.validate_pool_tree(repo, commit, false)
+    }
+    pub(crate) fn validate_parent_tree_features(&self, repo: &str, commit: &str) -> Result<()> {
+        self.validate_pool_tree(repo, commit, true)
+    }
+    fn validate_pool_tree(&self, repo: &str, commit: &str, allow_gitlinks: bool) -> Result<()> {
         let allow_lfs = self.repositories.binding_unfenced(repo)?.allow_lfs();
         let pool = self.repositories.pool_path(repo);
         let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(&pool, args, stdin);
@@ -156,6 +162,7 @@ impl RepositoryService {
             &pool,
             commit,
             allow_lfs,
+            allow_gitlinks,
             &self.repositories.runner,
             &mut git_run,
             &mut read_blob,
@@ -163,6 +170,23 @@ impl RepositoryService {
         Ok(())
     }
     pub(crate) fn validate_tree_at(&self, repo: &str, path: &Path, commit: &str) -> Result<()> {
+        self.validate_local_tree(repo, path, commit, false)
+    }
+    pub(crate) fn validate_parent_tree_at(
+        &self,
+        repo: &str,
+        path: &Path,
+        commit: &str,
+    ) -> Result<()> {
+        self.validate_local_tree(repo, path, commit, true)
+    }
+    fn validate_local_tree(
+        &self,
+        repo: &str,
+        path: &Path,
+        commit: &str,
+        allow_gitlinks: bool,
+    ) -> Result<()> {
         let allow_lfs = self.repositories.binding_unfenced(repo)?.allow_lfs();
         let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(path, args, stdin);
         let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
@@ -183,6 +207,7 @@ impl RepositoryService {
             path,
             commit,
             allow_lfs,
+            allow_gitlinks,
             &self.repositories.runner,
             &mut git_run,
             &mut read_blob,

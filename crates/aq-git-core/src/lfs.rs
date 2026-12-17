@@ -306,6 +306,7 @@ pub(crate) fn inspect_tree(
     repo_dir: &Path,
     commit: &str,
     allow_lfs: bool,
+    allow_gitlinks: bool,
     runner: &crate::git::GitRunner,
     git_run: &mut impl FnMut(&[String], &[u8]) -> Result<Vec<u8>>,
     read_blob: &mut impl FnMut(&str, usize) -> Result<Vec<u8>>,
@@ -314,6 +315,7 @@ pub(crate) fn inspect_tree(
     let mut seen_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut attribute_files = 0usize;
     let mut has_lfs_filter = false;
+    let mut has_submodules = false;
     let mut regular_entries = Vec::new();
 
     for entry in entries_raw.split(|x| *x == 0).filter(|x| !x.is_empty()) {
@@ -326,13 +328,14 @@ pub(crate) fn inspect_tree(
         let [mode, kind, oid] = fields.as_slice() else {
             return Err(Error::new("git_failed", "malformed tree entry"));
         };
-        if *mode == "160000" {
+        if *mode == "160000" && !allow_gitlinks {
             return Err(Error::new(
                 "unsupported_feature",
                 "submodules are not supported",
             ));
         }
         let entry_path = &entry[tab + 1..];
+        has_submodules |= *mode == "160000" || entry_path == b".gitmodules";
         validate_tree_path(entry_path)?;
         if !seen_paths.insert(entry_path.to_vec()) {
             return Err(Error::new("invalid_path", "Duplicate path in tree")
@@ -380,6 +383,10 @@ pub(crate) fn inspect_tree(
                 path: entry_path.to_vec(),
             });
         }
+    }
+
+    if allow_gitlinks && has_submodules {
+        crate::repository::direct_submodules(&mut |args| git_run(&args, &[]), commit)?;
     }
 
     if !has_lfs_filter || regular_entries.is_empty() {

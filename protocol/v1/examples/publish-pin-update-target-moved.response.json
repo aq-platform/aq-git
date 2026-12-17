@@ -1,0 +1,35 @@
+{
+  "protocol_version": 1,
+  "request_id": "publish-pin-update-example",
+  "ok": true,
+  "operation_id": "22222222-2222-4222-8222-222222222222",
+  "operation_state": "complete",
+  "result": {
+    "outcome": "rejected",
+    "reason": "target_moved",
+    "observed_target": {
+      "algorithm": "sha1",
+      "hex": "ffffffffffffffffffffffffffffffffffffffff"
+    },
+    "observed_at": "2026-10-30T00:00:00Z",
+    "expected_old": {
+      "algorithm": "sha1",
+      "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "divergent_pin": {
+      "path": "deps/shared",
+      "expected_old": {
+        "algorithm": "sha1",
+        "hex": "cccccccccccccccccccccccccccccccccccccccc"
+      },
+      "observed": {
+        "algorithm": "sha1",
+        "hex": "9999999999999999999999999999999999999999"
+      },
+      "delivered": {
+        "algorithm": "sha1",
+        "hex": "dddddddddddddddddddddddddddddddddddddddd"
+      }
+    }
+  }
+}

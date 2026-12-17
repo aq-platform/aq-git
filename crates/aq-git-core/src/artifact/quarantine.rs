@@ -128,7 +128,8 @@ impl Incoming<'_> {
                 "base is not ancestor of source",
             ));
         }
-        self.service.validate_tree_at(
+        self.protect_source_at(quarantine)?;
+        self.service.validate_parent_tree_at(
             &self.binding.repository_id,
             quarantine,
             &manifest.source.hex,

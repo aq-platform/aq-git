@@ -95,7 +95,7 @@ impl Outgoing<'_> {
                 "base is not ancestor of source",
             ));
         }
-        self.service.validate_tree_features(repo, source)?;
+        self.service.validate_parent_tree_features(repo, source)?;
         Ok(())
     }
     fn confirmed_prerequisites(&self, p: &Export) -> Result<BTreeSet<String>> {

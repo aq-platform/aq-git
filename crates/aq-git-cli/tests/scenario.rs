@@ -461,6 +461,10 @@ fn submodules_capability_and_parent_only_wire_success_and_failure() {
         capability["result"]["git"]["direct_submodules"],
         "committed_declarations_v1"
     );
+    assert_eq!(
+        capability["result"]["git"]["gitlink_protection"],
+        "authorized_pin_update_v1"
+    );
     let seed = temp.path().join("parent");
     std::fs::create_dir(&seed).unwrap();
     git(&seed, &["init", "-b", "main"]);

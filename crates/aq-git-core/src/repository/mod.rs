@@ -387,6 +387,7 @@ pub use queries::{
     BLOB_MAX_BYTES, DIFF_PATCH_MAX_BYTES, DIFF_PATCH_MAX_PATHS, DIFF_PATCH_PATH_BYTES,
     LFS_INVENTORY_MAX_BYTES,
 };
+pub(crate) use registration::direct_submodules;
 pub use registration::validate_sensitive_input;
 
 pub const OPERATIONS: &[&str] = &[

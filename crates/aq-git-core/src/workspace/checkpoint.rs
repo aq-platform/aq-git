@@ -159,7 +159,17 @@ impl CheckpointOperation<'_> {
                 "assignment base is not ancestor of source",
             ));
         }
-        self.service.validate_tree_at(self.repo, &w.path, &source)?;
+        // Ordinary work keeps the base's submodule pins and metadata in every
+        // new commit. A refusal records nothing and leaves HEAD and refs as is.
+        let base = vec![w.base.clone()];
+        crate::gitlinks::protect(
+            &mut |args| self.service.git_at(&w.path, args),
+            &source,
+            &base,
+            &base,
+        )?;
+        self.service
+            .validate_parent_tree_at(self.repo, &w.path, &source)?;
         let source_tree = self.commit_tree(w, &source)?;
         let c = CheckpointRecord {
             index_tree_before,
@@ -257,7 +267,7 @@ impl CheckpointOperation<'_> {
         let op = self.op;
         let repo = self.repo;
         self.service
-            .validate_tree_at(repo, &w.path, &checkpoint.source)?;
+            .validate_parent_tree_at(repo, &w.path, &checkpoint.source)?;
         // Transfer the private source closure into the node pool before retention acknowledgement.
         self.service.repositories.git(
             repo,
@@ -270,7 +280,7 @@ impl CheckpointOperation<'_> {
             ],
         )?;
         self.service
-            .validate_tree_features(repo, &checkpoint.source)?;
+            .validate_parent_tree_features(repo, &checkpoint.source)?;
         self.service.pin(operations::Pin {
             repo,
             generation: self.generation,

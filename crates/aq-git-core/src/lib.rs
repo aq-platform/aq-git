@@ -3,6 +3,7 @@ pub mod artifact;
 pub mod candidate;
 pub mod git;
 pub mod git_http;
+pub mod gitlinks;
 pub mod health;
 pub mod lfs;
 pub mod lifecycle;
