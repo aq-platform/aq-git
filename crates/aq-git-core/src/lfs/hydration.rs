@@ -38,11 +38,19 @@ struct Fetch {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadObject {
+pub(crate) struct ReadObject {
     commit: ObjectId,
     inventory_sha256: String,
     source: Source,
     sha256: String,
+}
+
+impl ReadObject {
+    pub(crate) fn parse(params: &Value) -> Result<Self> {
+        let read: Self = serde_json::from_value(params.clone()).map_err(|_| invalid_params())?;
+        validate_sha256(&read.sha256)?;
+        Ok(read)
+    }
 }
 
 struct Approved<'a> {
@@ -107,9 +115,7 @@ impl RepositoryService {
             request
                 .validate()
                 .map_err(|e| Error::new(e.code, e.message))?;
-            let params: ReadObject =
-                serde_json::from_value(request.params.clone()).map_err(|_| invalid_params())?;
-            validate_sha256(&params.sha256)?;
+            let params = ReadObject::parse(&request.params)?;
             let repo = request
                 .repository_id
                 .as_deref()

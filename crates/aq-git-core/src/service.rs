@@ -299,10 +299,13 @@ impl RepositoryService {
             "capabilities" => Ok(self.capabilities()),
             LFS_PROBE => self.repositories.runner.probe_lfs_clients(),
             LFS_FETCH => self.fetch_lfs(r),
-            LFS_READ => Err(Error::new(
-                "unsupported_feature",
-                "Use the central streaming transport for Git LFS reads",
-            )),
+            LFS_READ => {
+                crate::lfs::hydration::ReadObject::parse(&r.params)?;
+                Err(Error::new(
+                    "unsupported_feature",
+                    "Use the central streaming transport for Git LFS reads",
+                ))
+            }
             "service.health" => Ok(self.health()),
             "service.metrics" => Ok(
                 json!({"queries":self.repositories.query_metrics(),"git":self.repositories.runner.metrics(),
