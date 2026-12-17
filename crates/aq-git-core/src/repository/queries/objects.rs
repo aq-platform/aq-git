@@ -244,6 +244,15 @@ impl RepositoryManager {
         Ok(json!({"oid":typed(&current),"size":content.len(),"content_base64":base64(&content)}))
     }
     fn query_lfs_inventory(&self, b: &Binding, p: &Value) -> Result<Value> {
+        let commit = oid(p, "commit")?;
+        let (inventory, tree) = self.lfs_inventory(b, &commit)?;
+        Ok(inventory.to_json(&b.repository_id, b.binding_generation, &commit, &tree))
+    }
+    pub(crate) fn lfs_inventory(
+        &self,
+        b: &Binding,
+        commit: &str,
+    ) -> Result<(crate::lfs::LfsInventory, String)> {
         if !b.allow_lfs() {
             return Err(Error::new(
                 "unsupported_feature",
@@ -251,8 +260,7 @@ impl RepositoryManager {
             ));
         }
         let pool = self.pool_path(&b.repository_id);
-        let commit = oid(p, "commit")?;
-        let (kind, bytes) = self.readers.object(&self.runner, &pool, &commit, 65536)?;
+        let (kind, bytes) = self.readers.object(&self.runner, &pool, commit, 65536)?;
         if kind != "commit" {
             return Err(Error::new("invalid_request", "Expected commit object"));
         }
@@ -287,14 +295,14 @@ impl RepositoryManager {
         };
         let inventory = crate::lfs::inspect_tree(
             &pool,
-            &commit,
+            commit,
             true,
             false,
             &self.runner,
             &mut git_run,
             &mut read_blob,
         )?;
-        Ok(inventory.to_json(&b.repository_id, b.binding_generation, &commit, &tree))
+        Ok((inventory, tree))
     }
     fn query_diff(&self, b: &Binding, p: &Value) -> Result<Value> {
         let id = &b.repository_id;

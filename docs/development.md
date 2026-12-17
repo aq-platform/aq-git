@@ -58,3 +58,19 @@ scripts/check-docs                                   # standalone; absent siblin
 scripts/check-docs --sibling-root ~/src --require-siblings   # full cross-repository check
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
+
+
+### Private GitHub LFS read probe
+
+The correctness workflow exercises the pinned official clients against a loopback HTTPS Git and LFS fixture. It reports the client versions and selected test counts. The fixture uses a local TLS tunnel for the App hostname and a separate signed-action origin.
+
+The protected GitHub LFS read workflow runs from `main` via workflow dispatch. Configure the `private-lfs-read` GitHub environment to allow only the protected branch and require the repository owner's review. Set the environment variables `AQ_GITHUB_APP_CLIENT_ID`, `AQ_GITHUB_APP_INSTALLATION_ID`, and `AQ_GITHUB_REPOSITORY_ID` for the approved App and target repository. Set its private key in the environment secret `AQ_LFS_PROBE_APP_PRIVATE_KEY`. The command requests a fresh installation token scoped to Contents read for that one repository. Its state, grant, and downloaded bytes are disposable.
+
+From the source root, with the approved environment and the verified client pair, run:
+
+```sh
+scripts/lfs-github-probe --aq-git /path/to/aq-git \
+  --git /usr/local/bin/git --git-lfs /usr/local/bin/git-lfs
+```
+
+The probe reads `ElectricJack/moss-and-spade-business-logic` at `f0acf853fcf2b8592dfd77f6554822b7d4b2b693`. It independently compares the 131-byte Git pointer with the size and SHA-256 of the 150842-byte `design/moss-and-spade-logo.png` streamed from a fresh central store. Only `verified_real_download` records a verified GitHub transfer. Exit status 77 and an `external_wait_*` result indicate an unavailable approved grant. The workflow publishes the binary, reusable command, and sanitized JSON evidence as the build artifact.

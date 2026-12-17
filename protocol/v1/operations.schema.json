@@ -572,6 +572,100 @@
         "commit"
       ]
     },
+    "lfs_source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "observation"
+            },
+            "observation_id": {
+              "$ref": "#/$defs/uuid"
+            },
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "observation_id",
+            "ref"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "retention"
+            },
+            "retention_handle": {
+              "$ref": "#/$defs/uuid"
+            }
+          },
+          "required": [
+            "kind",
+            "retention_handle"
+          ]
+        }
+      ]
+    },
+    "lfs_fetch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/oid"
+        },
+        "inventory_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source": {
+          "$ref": "#/$defs/lfs_source"
+        }
+      },
+      "required": [
+        "commit",
+        "inventory_sha256",
+        "source"
+      ]
+    },
+    "lfs_read": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/oid"
+        },
+        "inventory_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source": {
+          "$ref": "#/$defs/lfs_source"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "commit",
+        "inventory_sha256",
+        "source",
+        "sha256"
+      ]
+    },
+    "lfs_probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
+    },
     "contains": {
       "type": "object",
       "additionalProperties": false,

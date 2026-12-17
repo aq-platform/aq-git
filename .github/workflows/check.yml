@@ -36,7 +36,20 @@ jobs:
           set -euo pipefail
           command -v git >/dev/null
           command -v git-lfs >/dev/null
-          output="$(cargo test -p aq-git-core --test repository --locked lfs_official_client)"
+          output="$(cargo test -p aq-git-core --test repository --locked lfs_official_client -- --skip lfs_official_client_hydration)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
+      - name: Official Git LFS authenticated HTTPS hydration tests
+        run: |
+          set -euo pipefail
+          test -x "$AQ_GIT_TEST_GIT"
+          test -x "$AQ_GIT_TEST_GIT_LFS"
+          "$AQ_GIT_TEST_GIT" --version
+          "$AQ_GIT_TEST_GIT_LFS" version
+          output="$(cargo test -p aq-git-core --test repository --locked lfs_official_client_hydration)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
+          output="$(cargo test -p aq-git-cli --test scenario --locked lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket)"
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
       - run: scripts/check-all

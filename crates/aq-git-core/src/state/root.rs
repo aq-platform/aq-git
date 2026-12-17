@@ -137,6 +137,18 @@ impl StateRoot {
         directory.sync_all().map_err(io)?;
         Ok(self.path().join(relative))
     }
+    pub(crate) fn open_lfs_object(&self, relative: &Path) -> Result<File> {
+        let (parent, name) = self.parent_fd(relative, false).map_err(|error| {
+            if error.code == "state_not_found" {
+                crate::lfs::hydration::object_open_error(std::io::ErrorKind::NotFound.into())
+            } else {
+                error
+            }
+        })?;
+        open_readonly_at(&parent, &name, libc::O_NONBLOCK)
+            .map_err(crate::lfs::hydration::object_open_error)
+    }
+
     pub fn read_json<T: DeserializeOwned>(&self, relative: impl AsRef<Path>) -> Result<Option<T>> {
         let open = || {
             let (parent, name) = self.parent_fd(relative.as_ref(), false)?;

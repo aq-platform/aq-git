@@ -1,0 +1,6 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs.probe-example",
+  "operation": "lfs.probe",
+  "params": {}
+}

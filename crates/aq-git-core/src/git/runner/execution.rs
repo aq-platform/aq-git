@@ -8,6 +8,7 @@ pub(super) struct RunOptions<'a> {
     pub(super) sink: Option<(std::fs::File, usize)>,
     pub(super) disk_budget: Option<(&'a Path, u64)>,
     pub(super) remote_auth: Option<&'a super::super::credentials::RemoteAuth>,
+    pub(super) executable_path: Option<&'a Path>,
 }
 impl RunOptions<'_> {
     pub(super) fn new(timeout: Duration) -> Self {
@@ -19,6 +20,7 @@ impl RunOptions<'_> {
             sink: None,
             disk_budget: None,
             remote_auth: None,
+            executable_path: None,
         }
     }
 }
@@ -144,6 +146,9 @@ impl GitRunner {
         let mut command = prepared.command;
         if let Some(auth) = options.remote_auth {
             auth.configure(&mut command);
+        }
+        if let Some(path) = options.executable_path {
+            command.env("PATH", path);
         }
         command
             .envs(options.extra_env.iter().map(|(key, value)| (key, value)))

@@ -171,7 +171,7 @@ pub struct RepositoryManager {
     gates: Arc<Mutex<BTreeMap<String, std::sync::Weak<RwLock<()>>>>>,
     flights: SyncFlights,
     /// Operator-selected profile configuration outside the state root, if any.
-    credential_profiles: Option<PathBuf>,
+    pub(crate) credential_profiles: Option<PathBuf>,
 }
 #[derive(Default)]
 struct Cache {
@@ -314,7 +314,11 @@ impl RepositoryManager {
     pub fn checked_binding(&self, r: &Request) -> Result<Binding> {
         if matches!(
             r.operation.as_str(),
-            DIFF_PATCH_PATHS | "submodules" | LFS_INVENTORY
+            DIFF_PATCH_PATHS
+                | "submodules"
+                | LFS_INVENTORY
+                | aq_git_protocol::LFS_FETCH
+                | aq_git_protocol::LFS_READ
         ) && r.expected_binding_generation.unwrap_or(0) == 0
         {
             return Err(Error::new(

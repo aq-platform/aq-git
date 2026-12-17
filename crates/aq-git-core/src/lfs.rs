@@ -6,6 +6,9 @@
 
 use crate::{Error, Result, operations::wire_oid};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub(crate) mod hydration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -29,6 +32,7 @@ pub struct LfsEntry {
     pub raw_path: Vec<u8>,
     pub mode: String,
     pub blob_oid: String,
+    blob_size: usize,
     pub sha256: String,
     pub size: u64,
 }
@@ -66,7 +70,7 @@ impl LfsInventory {
             .iter()
             .map(|(sha256, size)| json!({"sha256": sha256, "size": size}))
             .collect();
-        json!({
+        let mut result = json!({
             "repository_id": repository_id,
             "binding_generation": binding_generation,
             "commit": wire_oid(commit),
@@ -78,7 +82,9 @@ impl LfsInventory {
                 "unique_objects": self.objects.len(),
                 "unique_bytes": self.unique_bytes,
             }
-        })
+        });
+        result["inventory_sha256"] = json!(hex::encode(Sha256::digest(result.to_string())));
+        result
     }
 }
 
@@ -474,6 +480,7 @@ pub(crate) fn inspect_tree(
             raw_path: entry.path,
             mode: entry.mode,
             blob_oid: entry.blob_oid,
+            blob_size: blob.len(),
             sha256: ptr.sha256,
             size: ptr.size,
         });

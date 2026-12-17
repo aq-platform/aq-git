@@ -1,0 +1,2 @@
+{"protocol_version":1,"request_id":"lfs.read-example","ok":true,"result":{"repository_id":"11111111-1111-4111-8111-111111111111","binding_generation":1,"commit":{"algorithm":"sha1","hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"inventory_sha256":"4e216e786e62f314ef329b62d775ebf4a9f0f0e12db314d2ebdd2baeccd7d6c4","sha256":"f0dad327e22e8cddc2e8057cf16d9b16ea6e36e87d31f46ee4d5943c69609c4f","size":14,"encoding":"raw"}}
+fixture asset

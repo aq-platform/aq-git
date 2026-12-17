@@ -92,6 +92,7 @@
               "workspace.create",
               "workspace.checkpoint",
               "workspace.retire",
+              "lfs.fetch",
               "artifact.export",
               "artifact.import",
               "candidate.create",
@@ -559,6 +560,89 @@
           "repository_id",
           "expected_binding_generation"
         ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "lfs.fetch"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/lfs_fetch"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "expected_binding_generation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        },
+        "required": [
+          "params",
+          "repository_id",
+          "expected_binding_generation"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "lfs.read"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/lfs_read"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "expected_binding_generation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        },
+        "required": [
+          "params",
+          "repository_id",
+          "expected_binding_generation"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "lfs.probe"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/lfs_probe"
+          }
+        }
       }
     },
     {

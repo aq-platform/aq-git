@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Verify the pinned private GitHub asset with a fresh, read-only App grant."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = "ElectricJack/moss-and-spade-business-logic"
+REMOTE = f"https://github.com/{REPOSITORY}.git"
+COMMIT = {"algorithm": "sha1", "hex": "f0acf853fcf2b8592dfd77f6554822b7d4b2b693"}
+PATH = "design/moss-and-spade-logo.png"
+POINTER_BYTES = 131
+ASSET_BYTES = 150842
+
+
+class ProbeError(Exception):
+    pass
+
+
+def require(condition, code):
+    if not condition:
+        raise ProbeError(code)
+
+
+def clients(args, workspace, profiles, repo):
+    base = [str(args.aq_git), "--state-dir", str(workspace / "state"),
+            "--git-executable", str(args.git), "--git-lfs-executable", str(args.git_lfs),
+            "--credential-profiles", str(profiles), "--json", "--input", "-"]
+
+    def invoke(operation, params, generation=1, mutate=False, output=None):
+        request = dict(protocol_version=1, request_id=str(uuid.uuid4()), operation=operation,
+                       params=params)
+        if operation != "lfs.probe":
+            request.update(repository_id=repo, expected_binding_generation=generation)
+        if mutate:
+            request["operation_id"] = str(uuid.uuid4())
+        command = base + (["--lfs-output", str(output)] if output is not None else []) + [operation]
+        child = subprocess.run(command, input=json.dumps(request).encode(),
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+        response = json.loads(child.stdout)
+        require(child.returncode == 0 and response["ok"], f"{operation}_failed")
+        return response["result"]
+
+    return invoke
+
+
+def download(invoke, workspace):
+    invoke("repo.register", {"mode": "central", "identity": REPOSITORY, "remote_url": REMOTE,
+                            "allowed_refs": ["refs/heads/main"], "credential_profile": "app",
+                            "feature_profile": "lfs_v1"}, generation=0, mutate=True)
+    observation = invoke("repo.sync", {}, mutate=True)
+    pointer = invoke("blob", {"commit": COMMIT, "path": PATH, "max_bytes": POINTER_BYTES})
+    contents = base64.b64decode(pointer["content_base64"], validate=True)
+    require(len(contents) == POINTER_BYTES, "unexpected_pointer_length")
+    match = re.fullmatch(
+        rb"version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize 150842\n",
+        contents)
+    require(match is not None, "unexpected_pointer")
+    sha256 = match[1].decode("ascii")
+    inventory = invoke("lfs.inventory", {"commit": COMMIT})
+    expected = {"path": {"encoding": "utf8", "value": PATH}, "blob_oid": pointer["oid"],
+                "sha256": sha256, "size": ASSET_BYTES}
+    require(any(all(entry[key] == value for key, value in expected.items())
+                for entry in inventory["entries"]), "inventory_mismatch")
+    source = {"kind": "observation", "observation_id": observation["observation_id"],
+              "ref": "refs/heads/main"}
+    request = {"commit": COMMIT, "inventory_sha256": inventory["inventory_sha256"], "source": source}
+    receipt = invoke("lfs.fetch", request, mutate=True)
+    require(receipt["commit"] == COMMIT and receipt["inventory_sha256"] == request["inventory_sha256"],
+            "receipt_mismatch")
+    output = workspace / "asset"
+    header = invoke("lfs.read", dict(request, sha256=sha256), output=output)
+    require(header["sha256"] == sha256 and header["size"] == ASSET_BYTES, "stream_header_mismatch")
+    with output.open("rb") as asset:
+        actual = hashlib.file_digest(asset, "sha256").hexdigest()
+    require(output.stat().st_size == ASSET_BYTES and actual == sha256, "asset_mismatch")
+    return {"pointer_blob": pointer["oid"], "pointer_bytes": len(contents),
+            "asset_bytes": output.stat().st_size, "asset_sha256": actual}
+
+
+def probe(args, report):
+    variables = ("AQ_GITHUB_APP_CLIENT_ID", "AQ_GITHUB_APP_INSTALLATION_ID", "AQ_GITHUB_REPOSITORY_ID")
+    settings = [os.environ.get(key) for key in variables]
+    key = os.environ.pop("AQ_LFS_PROBE_APP_PRIVATE_KEY", "")
+    with tempfile.TemporaryDirectory(prefix="aq-lfs-github-", dir="/tmp") as temporary:
+        workspace = Path(temporary)
+        repo = str(uuid.uuid4())
+        profiles = workspace / "profiles.json"
+        profiles.write_text(json.dumps({"app": {"kind": "github_app", "token_dir": str(workspace)}}))
+        invoke = clients(args, workspace, profiles, repo)
+        report["clients"] = invoke("lfs.probe", {})
+        with args.aq_git.open("rb") as binary:
+            report["binary_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+        if not (all(settings) and key):
+            report["status"] = "external_wait_missing_approved_grant"
+            return 77
+        refresh = runpy.run_path(str(ROOT / "deploy/github-app/refresh.py"))
+        key_path = workspace / "app-key.pem"
+        key_path.touch(mode=0o600)
+        key_path.write_text(key)
+        try:
+            repository = refresh["Repository"](int(settings[2]), REPOSITORY)
+            installation = refresh["Installation"](settings[0], settings[1], key_path)
+            request = refresh["installation_token_request"](installation, repository, contents="read")
+            opener = refresh["build_opener"](refresh["ProxyHandler"]({}), refresh["NoRedirects"]())
+            token, expires = refresh["validate_grant"](
+                refresh["request_token"](opener, request), repository, contents="read")
+        except refresh["RefreshError"]:
+            report["status"] = "external_wait_app_grant_unavailable"
+            return 77
+        finally:
+            key_path.unlink()
+        grant = workspace / f"{repo}-{hashlib.sha256(REMOTE.encode()).hexdigest()}.json"
+        grant.touch(mode=0o600)
+        grant.write_text(json.dumps(dict(repository_id=repo, remote_url=REMOTE, token=token,
+                                         expires_at_ms=int(expires.timestamp() * 1000))))
+        report.update(download(invoke, workspace))
+    report["status"] = "verified_real_download"
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--aq-git", required=True, type=lambda x: Path(x).resolve())
+    parser.add_argument("--git", required=True, type=lambda x: Path(x).absolute())
+    parser.add_argument("--git-lfs", required=True, type=lambda x: Path(x).absolute())
+    args = parser.parse_args()
+    report = {"repository": REPOSITORY, "commit": COMMIT, "path": PATH, "transport": "github_https"}
+    if re.fullmatch(r"[a-f0-9]{40}", os.environ.get("GITHUB_SHA", "")):
+        report["build_revision"] = os.environ["GITHUB_SHA"]
+    try:
+        status = probe(args, report)
+    except ProbeError as problem:
+        report.update(status="verification_failed", reason=str(problem))
+        status = 1
+    except (ValueError, KeyError, OSError, TypeError, subprocess.SubprocessError):
+        report.update(status="verification_failed", reason="probe_execution_failed")
+        status = 1
+    print(json.dumps(report, sort_keys=True))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

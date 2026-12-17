@@ -24,20 +24,21 @@
           "algorithm": "sha1",
           "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         },
-        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "size": 1048576
+        "sha256": "f0dad327e22e8cddc2e8057cf16d9b16ea6e36e87d31f46ee4d5943c69609c4f",
+        "size": 14
       }
     ],
     "objects": [
       {
-        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "size": 1048576
+        "sha256": "f0dad327e22e8cddc2e8057cf16d9b16ea6e36e87d31f46ee4d5943c69609c4f",
+        "size": 14
       }
     ],
     "totals": {
       "entries": 1,
       "unique_objects": 1,
-      "unique_bytes": 1048576
-    }
+      "unique_bytes": 14
+    },
+    "inventory_sha256": "4e216e786e62f314ef329b62d775ebf4a9f0f0e12db314d2ebdd2baeccd7d6c4"
   }
 }

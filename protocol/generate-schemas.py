@@ -45,6 +45,15 @@ patch_path={'oneOf':[{'type':'string','minLength':1,'maxLength':4096},obj({'enco
 add('diff.patch.paths',obj({'base':ref('oid'),'target':ref('oid'),'paths':arr(patch_path,maxItems=2048),'selection_sha256':{'type':'string','minLength':64,'maxLength':64},'max_bytes':{'type':'integer','minimum':1,'maximum':4194304}},['base','target','paths','selection_sha256']))
 add('blob',obj({'commit':ref('oid'),'path':TEXT,'max_bytes':{'type':'integer','minimum':1,'maximum':1048576}},['commit','path','max_bytes']))
 add('lfs.inventory',obj({'commit':ref('oid')},['commit']))
+sha256={'type':'string','pattern':'^[0-9a-f]{64}$'}
+defs['lfs_source']={'oneOf':[
+    obj({'kind':{'const':'observation'},'observation_id':ref('uuid'),'ref':TEXT}, ['kind','observation_id','ref']),
+    obj({'kind':{'const':'retention'},'retention_handle':ref('uuid')}, ['kind','retention_handle'])
+]}
+lfs_fetch={'commit':ref('oid'),'inventory_sha256':sha256,'source':ref('lfs_source')}
+add('lfs.fetch',obj(lfs_fetch,lfs_fetch))
+add('lfs.read',obj(dict(lfs_fetch,sha256=sha256),[*lfs_fetch,'sha256']))
+add('lfs.probe',obj())
 add('contains',obj({'ancestor':ref('oid'),'descendant':ref('oid')},['ancestor','descendant']))
 item={'oneOf':[obj({'operation':{'const':op},'params':ref(ops[op])},['operation','params']) for op in ['inspect','tree','diff','contains']]}
 add('query.batch',obj({'items':arr(item,maxItems=100)},['items']))
@@ -88,7 +97,7 @@ def write_request_schema():
     for op,key in ops.items():
         then={'properties':{'params':{'$ref':f'operations.schema.json#/$defs/{key}'}}}
         if defs[key].get('required') or 'oneOf' in defs[key]:then['required']=['params']
-        if op in ('diff.patch.paths', 'submodules', 'lfs.inventory'):
+        if op in ('diff.patch.paths', 'submodules', 'lfs.inventory', 'lfs.fetch', 'lfs.read'):
             then['required'] += ['repository_id','expected_binding_generation']
             then['properties'].update(repository_id={'type':'string'},expected_binding_generation=uint(1))
         request['allOf'].append({'if':{'properties':{'operation':{'const':op}},'required':['operation']},'then':then})
@@ -102,13 +111,23 @@ params={op:{} for op in ops}
 params.update({'repo.register':{'binding':{'identity':'fixture','mode':'worker','binding_generation':1}},'repo.binding-update':{'binding':dict(identity='fixture',mode='worker',repository_id=uid,binding_generation=2,object_format='sha1'),'reason':'adopt caller generation'},'ref.delete':{'ref':'refs/heads/aq/'+handle,'expected_old':oid,'remote':True},'repo.retain_ref':{'ref':'refs/heads/main'},'inspect':{'oid':oid},'tree':{'oid':oid,'limit':100},'diff':{'base':oid,'target':other,'limit':100},'diff.patch':{'base':oid,'target':other,'max_bytes':4194304},'blob':{'commit':oid,'path':'.aq/research/output.json','max_bytes':1048576},'contains':{'ancestor':oid,'descendant':other},'query.batch':{'items':[{'operation':'contains','params':{'ancestor':oid,'descendant':other}}]},'workspace.create':{'base':oid},'workspace.inspect':{'workspace_id':handle},'workspace.checkpoint':{'workspace_id':handle,'expected_generation':1,'expected_head':oid,'quiescent':True,'mode':'all','commit':commit},'workspace.retire':{'workspace_id':handle,'expected_generation':2,'expected_head':oid,'quiescent':True},'artifact.export':{'source':other,'base':oid,'retention_handle':handle},'artifact.import':{'artifact_handle':handle},'candidate.create':{'base':oid,'sources':[{'oid':other,'retention_handle':handle}],'commit':commit},'candidate.show':{'candidate_id':handle},'publish':{'candidate_id':handle,'target':'refs/heads/main','expected_old':oid},'operation.show':{'target_operation_id':handle},'operation.reconcile':dict(target_operation_id=handle,expected_generation=1),'operation.resolve':dict(target_operation_id=handle,expected_generation=1,disposition='abandon',reason='old publisher stopped',old_publishers_stopped=True,evidence={'fixture':'process cleanup complete'}),'retention.release':dict(handle_id=handle,expected_generation=1,refs=[{'name':f'refs/aq-git/checkpoints/{handle}','oid':'a'*40}],reason='handoff acknowledged'),'repo.cache-evict':dict(expected_storage_generation=1,reconstructible=True,reason='rehydratable cache'),'recovery.clear-fence':dict(expected_incarnation=handle,reason='environment stopped',evidence={'fixture':'cleanup complete'},old_environment_stopped=True)})
 params['submodules']={'commit':oid}
 params['workspace.snapshot']={'workspace_id':handle,'expected_generation':1,'expected_head':oid,'quiescent':True}
+sample_asset=b'fixture asset\n'
+asset_sha=hashlib.sha256(sample_asset).hexdigest()
+lfs_inventory=dict(repository_id=uid,binding_generation=1,commit=oid,tree=other,
+    entries=[dict(path={'encoding':'utf8','value':'design/brand logo.bin'},mode='100644',blob_oid=other,sha256=asset_sha,size=len(sample_asset))],
+    objects=[dict(sha256=asset_sha,size=len(sample_asset))],
+    totals=dict(entries=1,unique_objects=1,unique_bytes=len(sample_asset)))
+inventory_sha=hashlib.sha256(json.dumps(lfs_inventory,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+lfs_inventory['inventory_sha256']=inventory_sha
 params['lfs.inventory']={'commit':oid}
+params['lfs.fetch']=dict(commit=oid,inventory_sha256=inventory_sha,source={'kind':'observation','observation_id':handle,'ref':'refs/heads/main'})
+params['lfs.read']=dict(params['lfs.fetch'],sha256=asset_sha)
 params['repo.retain_commit']={'repository_identity':'child-project','commit':oid,'ref':'refs/heads/main'}
 paths=['hello','unchanged']
 selection_sha256=hashlib.sha256(b''.join(path.encode() + bytes(1) for path in sorted(paths))).hexdigest()
 params['diff.patch.paths']=dict(params['diff.patch'],paths=paths,selection_sha256=selection_sha256)
-mutations={'repo.register','repo.binding-update','repo.sync','repo.retain_ref','repo.retain_commit','ref.delete','repo.cache-evict','workspace.create','workspace.checkpoint','workspace.retire','workspace.snapshot','artifact.export','artifact.import','candidate.create','publish','operation.reconcile','operation.resolve','retention.release','maintenance','recovery.clear-fence'}
-rootops={'capabilities','service.metrics','doctor','recovery.clear-fence'}
+mutations={'repo.register','repo.binding-update','repo.sync','repo.retain_ref','repo.retain_commit','ref.delete','repo.cache-evict','workspace.create','workspace.checkpoint','workspace.retire','workspace.snapshot','artifact.export','artifact.import','lfs.fetch','candidate.create','publish','operation.reconcile','operation.resolve','retention.release','maintenance','recovery.clear-fence'}
+rootops={'lfs.probe','capabilities','service.metrics','doctor','recovery.clear-fence'}
 def example_request(op):
     envelope = dict(protocol_version=1, request_id=op+'-example', operation=op, params=params[op])
     if op not in rootops:
@@ -117,7 +136,7 @@ def example_request(op):
         envelope['operation_id'] = operation
         if op not in rootops:
             envelope['expected_binding_generation'] = 0 if op == 'repo.register' else 1
-    if op in ('diff.patch.paths', 'submodules', 'lfs.inventory'):
+    if op in ('diff.patch.paths', 'submodules', 'lfs.inventory', 'lfs.fetch', 'lfs.read'):
         envelope['expected_binding_generation'] = 1
     return envelope
 
@@ -138,7 +157,7 @@ manifest=dict(format_version=1,repository_id=uid,repository_identity='fixture',b
 candidate=dict(candidate_id=handle,state='ready',base=oid,sources=[{'oid':other,'retention_handle':handle}],merge_profile='git-ort-v1',git_version='git version 2.43.0',commit=commit,supersedes=None,candidate=other,clean_prefix=other,conflict_step=None,conflicting_paths=[],conflict_paths_truncated=False,conflict_path_count=0,retention_handle=handle)
 results={
  'submodules':dict(repository_id=uid,repository_identity='fixture',binding_generation=1,commit=oid,gitmodules_blob=other,entries=[dict(path='deps/shared',oid=other,name='shared',declaration=dict(path='deps/shared',url='../child.git'))]),
- 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1','gitlink_protection':'authorized_pin_update_v1','feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':False,'push':False}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
+ 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1','gitlink_protection':'authorized_pin_update_v1','feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':True,'read':'verified_raw_v1','push':False}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
  'service.metrics':dict(git=dict(spawns=0,active=0,duration_micros=0,output_bytes=0,timeouts=0,output_limits=0),queries=dict(cache_bytes=0,cache_entries=0,object_exchanges=0)),
  'doctor':dict(state_format=1,inspected_operations=0,inspection_limit=1000,findings=[],process_incarnation=None),
  'repo.register':binding_result,'repo.show':binding_result,'repo.binding-update':dict(binding_result,binding_generation=2),
@@ -150,7 +169,10 @@ results={
  'diff':dict(entries=[dict(status='M',path={'encoding':'utf8','value':'hello'})],truncated=False),
  'diff.patch':dict(format='git_diff_binary_full_index_v1',base=oid,target=other,size=169,sha256='09e8aa0c64a80fc5a0e33cf2310590e022a9e2a4efde0f7339ae9248d5928403',patch={'encoding':'base64','value':'ZGlmZiAtLWdpdCBhL2hlbGxvIGIvaGVsbG8KaW5kZXggYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYS4uYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiAxMDA2NDQKLS0tIGEvaGVsbG8KKysrIGIvaGVsbG8KQEAgLTEgKzEgQEAKLW9uZQordHdvCg=='}),
  'blob':dict(oid=other,size=12,content_base64='eyJvayI6dHJ1ZX0K'),
- 'lfs.inventory':dict(repository_id=uid,binding_generation=1,commit=oid,tree=other,entries=[dict(path={'encoding':'utf8','value':'design/brand logo.bin'},mode='100644',blob_oid=other,sha256='c'*64,size=1048576)],objects=[dict(sha256='c'*64,size=1048576)],totals=dict(entries=1,unique_objects=1,unique_bytes=1048576)),
+ 'lfs.inventory':lfs_inventory,
+ 'lfs.fetch':dict(repository_id=uid,binding_generation=1,commit=oid,inventory_sha256=inventory_sha,verified_objects=1,verified_bytes=len(sample_asset)),
+ 'lfs.read':dict(repository_id=uid,binding_generation=1,commit=oid,inventory_sha256=inventory_sha,sha256=asset_sha,size=len(sample_asset),encoding='raw'),
+ 'lfs.probe':dict(git_version='git version 2.56.0',git_lfs_version='git-lfs/3.6.1 (GitHub; linux amd64; go 1.23.3; git ea47a34b)',strict_pointer=True),
  'contains':dict(contains=False,semantics='strict_commit_ancestry_v1'),
  'query.batch':dict(items=[dict(ok=True,result=dict(contains=False,semantics='strict_commit_ancestry_v1'))]),
  'workspace.create':workspace,'workspace.inspect':dict(workspace=workspace,head=oid,clean=True,status_encoding='hex',status=''),
@@ -179,7 +201,9 @@ def write_response_examples():
         (ROOT/'examples'/f'{op.replace(".","-")}.response.json').write_text(json.dumps(response,indent=2)+'\n')
 
 write_response_examples()
-errors=['unsupported_protocol','unsupported_feature','state_busy','state_incompatible','binding_conflict','idempotency_conflict','object_unavailable','observation_stale','prerequisite_missing','artifact_invalid','workspace_dirty','workspace_changed','conflicted','target_moved','operation_indeterminate','limit_exceeded','deadline_exceeded','overloaded','io_error','recovery_blocked','binding_in_use','retention_in_use','retention_released','not_found','not_a_file','too_large','invalid_path','lfs_pointer_invalid','lfs_pointer_inconsistent','invalid_submodules']
+stream_header=dict(protocol_version=1,request_id='lfs.read-example',ok=True,result=results['lfs.read'])
+(ROOT/'examples'/'lfs-read.stream').write_bytes(json.dumps(stream_header,separators=(',',':')).encode()+b'\n'+sample_asset)
+errors=['unsupported_protocol','unsupported_feature','state_busy','state_incompatible','binding_conflict','idempotency_conflict','object_unavailable','observation_stale','prerequisite_missing','artifact_invalid','workspace_dirty','workspace_changed','conflicted','target_moved','operation_indeterminate','limit_exceeded','deadline_exceeded','overloaded','io_error','recovery_blocked','binding_in_use','retention_in_use','retention_released','not_found','not_a_file','too_large','invalid_path','lfs_pointer_invalid','lfs_pointer_inconsistent','lfs_scope_denied','lfs_inventory_mismatch','lfs_object_unavailable','lfs_object_corrupt','lfs_credentials_unavailable','lfs_grant_revoked','lfs_remote_denied','invalid_submodules']
 error_dir=ROOT/'examples/errors';error_dir.mkdir(exist_ok=True)
 for code in errors:
     retry='safe_same_operation' if code in ['overloaded','state_busy','io_error','state_io','deadline_exceeded'] else 'refresh_inputs' if code in ['binding_conflict','target_moved','workspace_changed','object_unavailable','observation_stale','prerequisite_missing','generation_conflict'] else 'reconcile_first' if code=='operation_indeterminate' else 'manual'
