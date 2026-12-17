@@ -43,12 +43,22 @@ pub(crate) struct ReadObject {
     inventory_sha256: String,
     source: Source,
     sha256: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    attempt_id: Option<String>,
 }
 
 impl ReadObject {
     pub(crate) fn parse(params: &Value) -> Result<Self> {
         let read: Self = serde_json::from_value(params.clone()).map_err(|_| invalid_params())?;
         validate_sha256(&read.sha256)?;
+        if let Some(attempt) = &read.attempt_id {
+            operations::id(attempt)?;
+            if read.size.is_none() || !matches!(read.source, Source::Retention { .. }) {
+                return Err(invalid_params());
+            }
+        }
         Ok(read)
     }
 }
@@ -139,19 +149,26 @@ impl RepositoryService {
                                 "Requested object is outside the authorized inventory",
                             )
                         })?;
+                    if params.size.is_some_and(|expected| expected != size) {
+                        return Err(Error::new(
+                            "lfs_scope_denied",
+                            "Object size differs from the authorized inventory",
+                        ));
+                    }
                     let object = source.open_object(&params.sha256, size)?;
-                    Ok((
-                        json!({
-                            "repository_id": source.binding.repository_id,
-                            "binding_generation": source.binding.binding_generation,
-                            "commit": wire_oid(source.commit),
-                            "inventory_sha256": source.inventory_sha256,
-                            "sha256": params.sha256,
-                            "size": size,
-                            "encoding": "raw"
-                        }),
-                        object,
-                    ))
+                    let mut header = json!({
+                        "repository_id": source.binding.repository_id,
+                        "binding_generation": source.binding.binding_generation,
+                        "commit": wire_oid(source.commit),
+                        "inventory_sha256": source.inventory_sha256,
+                        "sha256": params.sha256,
+                        "size": size,
+                        "encoding": "raw"
+                    });
+                    if let Some(attempt) = &params.attempt_id {
+                        header["attempt_id"] = json!(attempt);
+                    }
+                    Ok((header, object))
                 },
             )
         })();
@@ -272,11 +289,17 @@ impl RepositoryService {
             Source::Retention { retention_handle } => {
                 operations::id(retention_handle)?;
                 let record = self.root.retention(retention_handle)?.ok_or_else(denied)?;
-                if record.repository_id != *repo {
+                if record.repository_id != *repo
+                    || record.binding_generation != binding.binding_generation
+                {
                     return Err(denied());
                 }
                 let live = self.active_handle(repo, retention_handle)?;
-                if !live.refs.iter().any(|reference| reference.oid == commit) {
+                let exact = live.refs.iter().any(|reference| reference.oid == commit);
+                let covered = self
+                    .retained_lfs_coverage(repo, retention_handle)?
+                    .is_some_and(|coverage| coverage.contains(commit));
+                if !exact && !covered {
                     return Err(denied());
                 }
             }
@@ -286,20 +309,13 @@ impl RepositoryService {
 }
 
 impl Approved<'_> {
-    fn object_dir(&self) -> String {
-        format!(
-            "repositories/{}/objects.git/lfs/objects",
-            self.binding.repository_id
-        )
-    }
-
     fn open_object(&self, oid: &str, size: u64) -> Result<File> {
-        // StateRoot creates all directory components without following symlinks.
-        // Merely reading an absent file should leave the store unchanged.
-        let path = self.object_dir();
-        let relative = Path::new(&path).join(object_path(oid));
-        let file = self.service.root.open_lfs_object(&relative)?;
-        verify(file, size, oid)
+        super::store::open(
+            &self.service.root,
+            &super::store::object_dir(&self.binding.repository_id),
+            oid,
+            size,
+        )
     }
 
     fn receipt(&self) -> Value {
@@ -371,10 +387,10 @@ impl Approved<'_> {
                 .open(&source)
                 .map_err(object_open_error)?;
             verify(file, size, oid)?.sync_all()?;
-            let directory = self
-                .service
-                .root
-                .create_dir(Path::new(&self.object_dir()).join(relative.parent().unwrap()))?;
+            let directory = self.service.root.create_dir(
+                super::store::object_dir(&self.binding.repository_id)
+                    .join(relative.parent().unwrap()),
+            )?;
             fs::rename(source, directory.join(oid))?;
             operations::sync_dir(&directory)?;
         }
@@ -394,11 +410,11 @@ fn write_git_tree_entry(output: &mut Vec<u8>, entry: &LfsEntry) {
     output.push(0);
 }
 
-fn object_path(oid: &str) -> PathBuf {
+pub(super) fn object_path(oid: &str) -> PathBuf {
     PathBuf::from(&oid[..2]).join(&oid[2..4]).join(oid)
 }
 
-fn validate_sha256(value: &str) -> Result<()> {
+pub(super) fn validate_sha256(value: &str) -> Result<()> {
     if value.len() != 64
         || !value
             .bytes()
@@ -409,7 +425,7 @@ fn validate_sha256(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_deadline() -> Result<()> {
+pub(super) fn check_deadline() -> Result<()> {
     if git::remaining_deadline().is_some_and(|remaining| remaining.is_zero()) {
         return Err(Error::new(
             "deadline_exceeded",
@@ -432,7 +448,7 @@ pub(crate) fn object_open_error(error: std::io::Error) -> Error {
     }
 }
 
-fn verify(mut file: File, size: u64, expected: &str) -> Result<File> {
+pub(super) fn verify(mut file: File, size: u64, expected: &str) -> Result<File> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() != size {
         return Err(corrupt());
@@ -457,7 +473,7 @@ fn verify(mut file: File, size: u64, expected: &str) -> Result<File> {
     Ok(file)
 }
 
-fn corrupt() -> Error {
+pub(super) fn corrupt() -> Error {
     Error::new(
         "lfs_object_corrupt",
         "Git LFS object size or SHA-256 differs from the authorized pointer",

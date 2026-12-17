@@ -39,14 +39,17 @@ impl From<crate::Error> for HttpError {
     fn from(error: crate::Error) -> Self {
         let status = match error.code.as_str() {
             "invalid_request" | "invalid_grant" | "invalid_path" => 400,
+            "lfs_scope_denied" => 403,
             "repository_not_found" | "state_not_found" => 404,
             "limit_exceeded" => 413,
+            "lfs_object_corrupt" => 422,
             "overloaded" => 503,
             "deadline_exceeded" | "git_timeout" => 504,
             "binding_conflict"
             | "recovery_blocked"
             | "retention_conflict"
             | "idempotency_conflict"
+            | "lfs_object_unavailable"
             | "object_unavailable"
             | "prerequisite_missing"
             | "unsupported_feature" => 409,
@@ -66,12 +69,14 @@ fn reason(status: u16) -> &'static str {
         100 => "Continue",
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Internal Server Error",

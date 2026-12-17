@@ -1,0 +1,16 @@
+{
+  "attempt_id": "d50a8616-f470-4bbb-9efc-57484872501c",
+  "repository_id": "08ee9a6e-7590-40fd-89d1-fdb722501e6e",
+  "binding_generation": 1,
+  "operation_id": "b8dcab5f-2703-4592-8a05-85bc79be7a11",
+  "base": {
+    "algorithm": "sha1",
+    "hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "source": {
+    "algorithm": "sha1",
+    "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+  "size": 1048586
+}

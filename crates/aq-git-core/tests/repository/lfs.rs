@@ -415,7 +415,8 @@ fn lfs_read_only_worker_source_and_binding_update_preserve_inventory() {
     let remote = t.path().join("remote");
     fs::create_dir(&remote).unwrap();
     git(&remote, &["init", "-b", "main"]);
-    let sha = hex::encode(Sha256::digest(b"worker-payload"));
+    let bytes = b"worker-payload";
+    let sha = hex::encode(Sha256::digest(bytes));
     fs::write(
         remote.join(".gitattributes"),
         "*.bin filter=lfs diff=lfs merge=lfs -text\n",
@@ -431,6 +432,10 @@ fn lfs_read_only_worker_source_and_binding_update_preserve_inventory() {
     let second = git(&remote, &["rev-parse", "HEAD"]);
 
     let (central, id) = register_and_sync(t.path(), &remote, &["refs/heads/main"], json!("lfs_v1"));
+    let object = format!("lfs/objects/{}/{}/{sha}", &sha[..2], &sha[2..4]);
+    let central_bytes = central.repositories.pool_path(&id).join(&object);
+    fs::create_dir_all(central_bytes.parent().unwrap()).unwrap();
+    fs::write(&central_bytes, bytes).unwrap();
     let retain = central.execute(request(
         &id,
         "repo.retain_ref",
@@ -477,6 +482,9 @@ fn lfs_read_only_worker_source_and_binding_update_preserve_inventory() {
         incoming.join("objects.bundle"),
     )
     .unwrap();
+    let staged = incoming.join(object);
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::copy(central_bytes, staged).unwrap();
     let imported = worker.execute(request(
         &id,
         "artifact.import",

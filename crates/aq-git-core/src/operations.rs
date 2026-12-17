@@ -170,7 +170,13 @@ impl RepositoryService {
         Ok(())
     }
     pub(crate) fn validate_tree_at(&self, repo: &str, path: &Path, commit: &str) -> Result<()> {
-        self.validate_local_tree(repo, path, commit, false)
+        self.inspect_local_tree(
+            path,
+            commit,
+            self.repositories.binding_unfenced(repo)?.allow_lfs(),
+            false,
+        )
+        .map(|_| ())
     }
     pub(crate) fn validate_parent_tree_at(
         &self,
@@ -178,16 +184,21 @@ impl RepositoryService {
         path: &Path,
         commit: &str,
     ) -> Result<()> {
-        self.validate_local_tree(repo, path, commit, true)
+        self.inspect_local_tree(
+            path,
+            commit,
+            self.repositories.binding_unfenced(repo)?.allow_lfs(),
+            true,
+        )
+        .map(|_| ())
     }
-    fn validate_local_tree(
+    pub(crate) fn inspect_local_tree(
         &self,
-        repo: &str,
         path: &Path,
         commit: &str,
+        allow_lfs: bool,
         allow_gitlinks: bool,
-    ) -> Result<()> {
-        let allow_lfs = self.repositories.binding_unfenced(repo)?.allow_lfs();
+    ) -> Result<crate::lfs::LfsInventory> {
         let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(path, args, stdin);
         let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
             let size = self.run_git_at(path, &["cat-file".into(), "-s".into(), oid.into()], &[])?;
@@ -211,8 +222,7 @@ impl RepositoryService {
             &self.repositories.runner,
             &mut git_run,
             &mut read_blob,
-        )?;
-        Ok(())
+        )
     }
 }
 

@@ -1,7 +1,7 @@
 use super::import::Incoming;
 use super::*;
 impl Incoming<'_> {
-    pub(super) fn import_bundle(&self, reference: &str) -> Result<()> {
+    pub(super) fn import_bundle(&self, reference: &str) -> Result<Coverage> {
         let op = self.operation;
         let limits = &self.limits;
         let incoming = &self.directory;
@@ -31,7 +31,9 @@ impl Incoming<'_> {
         self.initialize_quarantine(&quarantine, &pool)?;
         self.verify_bundle(&quarantine, &verified_bundle, reference)?;
         self.check_quarantine(&quarantine)?;
-        self.migrate_objects(&pool, &verified_bundle, reference)
+        let coverage = self.resolve_lfs(&quarantine)?;
+        self.migrate_objects(&pool, &verified_bundle, reference)?;
+        Ok(coverage)
     }
     fn initialize_quarantine(&self, quarantine: &Path, pool: &Path) -> Result<()> {
         let limits = &self.limits;

@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(crate) mod hydration;
+pub(crate) mod retention;
+pub(crate) mod store;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,

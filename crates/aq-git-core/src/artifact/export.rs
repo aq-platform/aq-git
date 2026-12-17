@@ -29,7 +29,16 @@ impl Outgoing<'_> {
         let limits = &self.limits;
         self.verify_source(&p)?;
         let unique = self.confirmed_prerequisites(&p)?;
-        let reference = self.pin_transfer(&p)?;
+        let coverage = self.service.lfs_coverage(
+            &self.service.repositories.pool_path(repo),
+            Some(&p.base.hex),
+            [&p.source.hex],
+            b.allow_lfs(),
+        )?;
+        coverage.check_byte_limit(limits.max_expanded_bytes)?;
+        self.service.record_pending_lfs(op, &coverage)?;
+        coverage.require_available(self.service, repo)?;
+        let reference = self.pin_transfer(&p, &coverage)?;
         let directory = self.service.root.create_dir(format!("artifacts/{op}"))?;
         reserve(
             &directory,
@@ -66,7 +75,14 @@ impl Outgoing<'_> {
         self.service
             .root
             .write_json(format!("artifacts/{op}/manifest.json"), &manifest)?;
-        Ok(json!({"artifact_handle":op,"manifest":manifest,"retention_handle":op}))
+        let mut result = json!({"artifact_handle":op,"manifest":manifest,"retention_handle":op});
+        if !coverage.objects.is_empty() {
+            result["lfs"] = coverage.receipt(&json!({
+                "repository_id":repo,"binding_generation":b.binding_generation,
+                "base":manifest.base,"source":manifest.source,"operation_id":op
+            }))?;
+        }
+        Ok(result)
     }
 
     fn verify_source(&self, p: &Export) -> Result<()> {
@@ -74,10 +90,15 @@ impl Outgoing<'_> {
         let source = p.source.hex.as_str();
         let base = p.base.hex.as_str();
         let source_handle = self.service.active_handle(repo, &p.retention_handle)?;
-        if !source_handle
+        let exact = source_handle
             .refs
             .iter()
-            .any(|reference| reference.oid == source)
+            .any(|reference| reference.oid == source);
+        if !exact
+            && !self
+                .service
+                .retained_lfs_coverage(repo, &p.retention_handle)?
+                .is_some_and(|coverage| coverage.contains(source))
         {
             return Err(Error::new(
                 "retention_conflict",
@@ -124,7 +145,7 @@ impl Outgoing<'_> {
         p.validate_transfer_mode(unique.contains(source))?;
         Ok(unique)
     }
-    fn pin_transfer(&self, p: &Export) -> Result<String> {
+    fn pin_transfer(&self, p: &Export, coverage: &Coverage) -> Result<String> {
         let b = self.binding;
         let repo = &b.repository_id;
         let op = self.operation;
@@ -134,16 +155,19 @@ impl Outgoing<'_> {
             .acquire_dependency(&p.retention_handle, op)?;
         // A transfer owns its pin independently of the source handle before transport can start.
         let reference = format!("refs/aq-git/transfers/{op}");
-        let pinned = self.service.pin(operations::Pin {
-            repo,
-            generation: b.binding_generation,
-            handle: op,
-            resource: "transfer",
-            refs: vec![RetentionRef {
-                name: reference.clone(),
-                oid: source.into(),
-            }],
-        });
+        let pinned = self.service.pin_with_lfs(
+            operations::Pin {
+                repo,
+                generation: b.binding_generation,
+                handle: op,
+                resource: "transfer",
+                refs: vec![RetentionRef {
+                    name: reference.clone(),
+                    oid: source.into(),
+                }],
+            },
+            Some(coverage),
+        );
         if let Err(error) = pinned {
             self.service
                 .root

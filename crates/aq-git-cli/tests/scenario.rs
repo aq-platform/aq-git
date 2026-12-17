@@ -656,6 +656,9 @@ fn lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket() {
         format!("version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize 3\n"),
     )
     .unwrap();
+    let directory = checkout.join(".git/lfs/objects/ba/78");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join(sha256), asset).unwrap();
     let checkpoint = service.call(&repo, "workspace.checkpoint", json!({
         "workspace_id":workspace["workspace_id"], "expected_generation":1,
         "expected_head":base, "quiescent":true, "mode":"all",
@@ -676,14 +679,6 @@ fn lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket() {
         "repository_id":repo,"expected_binding_generation":1,"params":params
     });
     read["params"]["sha256"] = json!(sha256);
-    let missing = exchange(&service.socket, &read);
-    assert_eq!(missing["error"]["code"], "lfs_object_unavailable");
-
-    let directory = service
-        .root
-        .join(format!("repositories/{repo}/objects.git/lfs/objects/ba/78"));
-    fs::create_dir_all(&directory).unwrap();
-    fs::write(directory.join(sha256), asset).unwrap();
     let receipt = service.call(&repo, "lfs.fetch", params);
     assert_eq!(receipt["verified_bytes"], 3);
     let mut socket = UnixStream::connect(&service.socket).unwrap();

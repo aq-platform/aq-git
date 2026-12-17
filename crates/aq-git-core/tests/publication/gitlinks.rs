@@ -305,6 +305,7 @@ fn gitlinks_ordinary_parent_edits_keep_link_entries_on_every_path() {
 
 #[test]
 fn gitlinks_bundle_import_checks_history_before_installing_transfer() {
+    use sha2::{Digest, Sha256};
     let f = Links::new();
     let receiver = crate::service_fixture::open(f.temp.path().join("receiver")).unwrap();
     success(receiver.execute(request(
@@ -312,6 +313,18 @@ fn gitlinks_bundle_import_checks_history_before_installing_transfer() {
         "repo.register",
         json!({"identity":"parent","mode":"worker"}),
     )));
+    let notes = vec![0xa2_u8; 4096];
+    let notes_hash = hex::encode(Sha256::digest(&notes));
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{notes_hash}\nsize {}\n",
+        notes.len()
+    );
+    let seed_lfs = |objects: &Path| {
+        let prefix = objects.join(&notes_hash[..2]).join(&notes_hash[2..4]);
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(prefix.join(&notes_hash), &notes).unwrap();
+    };
+    seed_lfs(&f.pool().join("lfs/objects"));
     let transfer = |tip: &str| {
         let (_, source_handle) = f.source(tip);
         let exported = success(f.service.execute(request(
@@ -328,6 +341,7 @@ fn gitlinks_bundle_import_checks_history_before_installing_transfer() {
         for file in ["manifest.json", "objects.bundle"] {
             std::fs::copy(source.join(file), staged.join(file)).unwrap();
         }
+        seed_lfs(&staged.join("lfs/objects"));
         receiver.execute(request(
             &f.parent,
             "artifact.import",
@@ -335,10 +349,6 @@ fn gitlinks_bundle_import_checks_history_before_installing_transfer() {
         ))
     };
     f.branch("bundle", &f.p0);
-    let pointer = format!(
-        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 4096\n",
-        "a2".repeat(32)
-    );
     f.edit(
         ".gitattributes",
         "*.bin filter=lfs diff=lfs merge=lfs -text\n",
@@ -356,6 +366,16 @@ fn gitlinks_bundle_import_checks_history_before_installing_transfer() {
     assert_eq!(
         git(&pool, &["show", &format!("{ordinary}:notes.bin")]),
         pointer.trim_end()
+    );
+    assert_eq!(
+        std::fs::read(
+            pool.join("lfs/objects")
+                .join(&notes_hash[..2])
+                .join(&notes_hash[2..4])
+                .join(&notes_hash)
+        )
+        .unwrap(),
+        notes
     );
 
     f.set_pin(PATH, &f.b);

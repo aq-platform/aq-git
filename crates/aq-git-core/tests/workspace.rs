@@ -413,11 +413,14 @@ fn whitespace_attributes_preserve_checkout_bytes_and_checkpoint() {
 
 #[test]
 fn lfs_pointers_preserve_exact_bytes_across_workspace_checkout_and_checkpoint() {
+    use sha2::{Digest, Sha256};
     let mut f = Fixture::new();
+    let original = (0_u8..=255).collect::<Vec<_>>().repeat(4096);
+    let original_hash = hex::encode(Sha256::digest(&original));
     let attributes = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
     let pointer = format!(
         "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1048576\n",
-        "a".repeat(64)
+        original_hash
     );
     std::fs::create_dir_all(f.source.join("design")).unwrap();
     std::fs::write(f.source.join("design/.gitattributes"), attributes).unwrap();
@@ -440,26 +443,42 @@ fn lfs_pointers_preserve_exact_bytes_across_workspace_checkout_and_checkpoint() 
         std::fs::read_to_string(path.join("design/brand logo.bin")).unwrap(),
         pointer
     );
+    let next = vec![0x5a; 2048];
+    let next_hash = hex::encode(Sha256::digest(&next));
     let pointer_2 = format!(
         "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 2048\n",
-        "b".repeat(64)
+        next_hash
     );
     std::fs::write(path.join("design/next.bin"), &pointer_2).unwrap();
-    let cp = success(
-        &f.service,
-        request(
-            &f.repository,
-            "workspace.checkpoint",
-            json!({
-                "workspace_id": w["workspace_id"],
-                "expected_generation": 1,
-                "expected_head": oid(&f.base),
-                "quiescent": true,
-                "mode": "all",
-                "commit": {"name": "Agent", "email": "a@example.test", "message": "add lfs pointer"}
-            }),
-        ),
+    let checkpoint = request(
+        &f.repository,
+        "workspace.checkpoint",
+        json!({
+            "workspace_id": w["workspace_id"],
+            "expected_generation": 1,
+            "expected_head": oid(&f.base),
+            "quiescent": true,
+            "mode": "all",
+            "commit": {"name": "Agent", "email": "a@example.test", "message": "add lfs pointer"}
+        }),
     );
+    let missing = f.service.execute(checkpoint.clone());
+    assert_eq!(missing.error.unwrap().code, "lfs_object_unavailable");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), f.base);
+    assert_eq!(
+        std::fs::read_to_string(path.join("design/next.bin")).unwrap(),
+        pointer_2
+    );
+    for (digest, bytes) in [(&original_hash, original), (&next_hash, next)] {
+        let prefix = path
+            .join(".git/lfs/objects")
+            .join(&digest[..2])
+            .join(&digest[2..4]);
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(prefix.join(digest), bytes).unwrap();
+    }
+    let cp = success(&f.service, checkpoint.clone());
+    assert_eq!(success(&f.service, checkpoint), cp);
     let inv = success(
         &f.service,
         request(

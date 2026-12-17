@@ -11,7 +11,12 @@ impl RepositoryService {
         let base = operations::oid(&p.base)?;
         let wid = operations::opid(r)?;
         self.commit_exists(repo, base)?;
-        self.validate_parent_tree_features(repo, base)?;
+        let coverage = self.lfs_coverage(
+            &self.repositories.pool_path(repo),
+            None,
+            [base],
+            binding.allow_lfs(),
+        )?;
         let mut w = self.allocate_record(binding, wid, base)?;
         if w.lifecycle == "active" {
             self.workspace_integrity(&w)?;
@@ -23,16 +28,19 @@ impl RepositoryService {
                 "workspace allocation has incompatible lifecycle",
             ));
         }
-        self.pin(operations::Pin {
-            repo,
-            generation: binding.binding_generation,
-            handle: wid,
-            resource: "workspace",
-            refs: vec![RetentionRef {
-                name: format!("refs/aq-git/workspaces/{wid}"),
-                oid: base.into(),
-            }],
-        })?;
+        self.pin_with_lfs(
+            operations::Pin {
+                repo,
+                generation: binding.binding_generation,
+                handle: wid,
+                resource: "workspace",
+                refs: vec![RetentionRef {
+                    name: format!("refs/aq-git/workspaces/{wid}"),
+                    oid: base.into(),
+                }],
+            },
+            Some(&coverage),
+        )?;
         if !w.path.exists() {
             self.populate_workspace(&mut w)?;
         }

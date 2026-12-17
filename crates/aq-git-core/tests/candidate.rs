@@ -512,10 +512,16 @@ fn candidate_merge_recomputes_lfs_inventory_and_rejects_broken_merged_pointer() 
     let remote = temp.path().join("remote");
     std::fs::create_dir(&remote).unwrap();
     git(&remote, &["init", "-b", "main"]);
-    let ptr = |ch: &str, size: u64| {
+    use sha2::{Digest, Sha256};
+    let assets = [vec![1; 100], vec![2; 200], vec![3; 300]];
+    let digests = assets
+        .each_ref()
+        .map(|bytes| hex::encode(Sha256::digest(bytes)));
+    let ptr = |index: usize| {
         format!(
-            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n",
-            ch.repeat(64)
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+            digests[index],
+            assets[index].len()
         )
     };
     std::fs::create_dir_all(remote.join("design")).unwrap();
@@ -524,7 +530,7 @@ fn candidate_merge_recomputes_lfs_inventory_and_rejects_broken_merged_pointer() 
         "*.bin filter=lfs diff=lfs merge=lfs -text\n",
     )
     .unwrap();
-    std::fs::write(remote.join("design/a.bin"), ptr("1", 100)).unwrap();
+    std::fs::write(remote.join("design/a.bin"), ptr(0)).unwrap();
     git(&remote, &["add", "."]);
     git(&remote, &["commit", "-m", "base lfs"]);
     let base = git(&remote, &["rev-parse", "HEAD"]);
@@ -537,14 +543,14 @@ fn candidate_merge_recomputes_lfs_inventory_and_rejects_broken_merged_pointer() 
     )
     .unwrap();
     std::fs::write(remote.join("design/ordinary.bin"), "plain text\n").unwrap();
-    std::fs::write(remote.join("design/b.bin"), ptr("2", 200)).unwrap();
+    std::fs::write(remote.join("design/b.bin"), ptr(1)).unwrap();
     git(&remote, &["add", "."]);
     git(&remote, &["commit", "-m", "left"]);
     let left = git(&remote, &["rev-parse", "HEAD"]);
 
     // Right adds c.bin and a branch adding a .dat rule without pointers.
     git(&remote, &["checkout", "-b", "right", &base]);
-    std::fs::write(remote.join("design/c.bin"), ptr("3", 300)).unwrap();
+    std::fs::write(remote.join("design/c.bin"), ptr(2)).unwrap();
     git(&remote, &["add", "."]);
     git(&remote, &["commit", "-m", "right"]);
     let right = git(&remote, &["rev-parse", "HEAD"]);
@@ -590,7 +596,7 @@ fn candidate_merge_recomputes_lfs_inventory_and_rejects_broken_merged_pointer() 
 
     let lh = retain(&service, &repo, &left);
     let rh = retain(&service, &repo, &right);
-    let candidate = success(service.execute(request(
+    let candidate_request = request(
         &repo,
         "candidate.create",
         json!({
@@ -598,7 +604,16 @@ fn candidate_merge_recomputes_lfs_inventory_and_rejects_broken_merged_pointer() 
             "sources": [{"oid": oid(&left), "retention_handle": lh}, {"oid": oid(&right), "retention_handle": rh}],
             "commit": {"name": "Candidate", "email": "c@example.test", "message": "merge lfs"}
         }),
-    )));
+    );
+    let missing = service.execute(candidate_request.clone());
+    assert_eq!(missing.error.unwrap().code, "lfs_object_unavailable");
+    let objects = service.repositories.pool_path(&repo).join("lfs/objects");
+    for (digest, bytes) in digests.iter().zip(&assets) {
+        let directory = objects.join(&digest[..2]).join(&digest[2..4]);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(digest), bytes).unwrap();
+    }
+    let candidate = success(service.execute(candidate_request));
     assert_eq!(candidate["state"], "ready");
     let merged_oid = candidate["candidate"].clone();
     let inv = success(service.execute(request(

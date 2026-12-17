@@ -8,8 +8,8 @@
 //! the `refs/heads/aq/*` task branches and the `refs/heads/aq-try/*` try refs; a
 //! push goes straight into the repository under Git's own safety (fsck, input size
 //! limit, quarantine) and a minimal `pre-receive` hook that admits only the grant's
-//! task branch and, when granted, the attempt's own try ref. The branch ref is the
-//! record of a result: there is no receipt and no retention of pushes. A try ref is
+//! task branch and, when granted, the attempt's own try ref. LFS sources require
+//! an accepted artifact receipt for the exact range. A try ref is
 //! an attempt's work in progress for a builder; it is never published.
 //! The endpoint decides nothing about delivery.
 mod hook;
@@ -100,7 +100,7 @@ impl GitHttpLimits {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Grant {
     pub repository: String,
-    /// The commit the task started from, as aq-server recorded it. Not enforced.
+    /// The commit the task started from, as aq-server recorded it.
     pub base: String,
     /// `refs/heads/aq/<task-id>`: the only ref a push may update.
     pub task_ref: String,
@@ -109,7 +109,7 @@ pub struct Grant {
     #[serde(default)]
     pub try_ref: Option<String>,
     pub max_push_bytes: u64,
-    /// Identifies the request; aq-git keeps no record under it.
+    /// Identifies the request or the retained source operation.
     pub operation: String,
 }
 fn is_oid(value: &str) -> bool {

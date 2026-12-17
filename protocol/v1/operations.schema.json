@@ -651,6 +651,14 @@
         "sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "attempt_id": {
+          "$ref": "#/$defs/uuid"
         }
       },
       "required": [
@@ -658,6 +666,20 @@
         "inventory_sha256",
         "source",
         "sha256"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "attempt_id"
+            ]
+          },
+          "then": {
+            "required": [
+              "size"
+            ]
+          }
+        }
       ]
     },
     "lfs_probe": {
@@ -917,10 +939,75 @@
       "properties": {
         "artifact_handle": {
           "$ref": "#/$defs/uuid"
+        },
+        "attempt_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "base": {
+          "$ref": "#/$defs/oid"
+        },
+        "source": {
+          "$ref": "#/$defs/oid"
+        },
+        "task_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "try_ref": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "artifact_handle"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "attempt_id"
+                ]
+              },
+              {
+                "required": [
+                  "base"
+                ]
+              },
+              {
+                "required": [
+                  "source"
+                ]
+              },
+              {
+                "required": [
+                  "task_ref"
+                ]
+              },
+              {
+                "required": [
+                  "try_ref"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "required": [
+              "attempt_id",
+              "base",
+              "source",
+              "task_ref"
+            ]
+          }
+        }
       ]
     },
     "pin_update": {
@@ -1280,6 +1367,7 @@
           "enum": [
             "indexes",
             "repack",
+            "lfs",
             null
           ]
         }
