@@ -1,0 +1,17 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs-endpoint-override-example",
+  "ok": false,
+  "error": {
+    "code": "unsupported_feature",
+    "message": "Repository LFS endpoint override (.lfsconfig) is unsupported",
+    "details": {
+      "reason": "endpoint_override",
+      "path": {
+        "encoding": "utf8",
+        "value": ".lfsconfig"
+      }
+    },
+    "retry": "manual"
+  }
+}

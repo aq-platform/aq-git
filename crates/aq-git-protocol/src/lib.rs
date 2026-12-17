@@ -14,6 +14,8 @@ pub const WORKSPACE_SNAPSHOT: &str = "workspace.snapshot";
 pub const REPO_RETAIN_REF: &str = "repo.retain_ref";
 /// Exact patch scoped to a caller-verified set of literal repository paths.
 pub const DIFF_PATCH_PATHS: &str = "diff.patch.paths";
+/// Per-revision Git LFS pointer discovery and unique object totals.
+pub const LFS_INVENTORY: &str = "lfs.inventory";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -311,12 +313,13 @@ impl Request {
                 "Registration requires expected_binding_generation zero",
             ));
         }
-        if self.operation == DIFF_PATCH_PATHS
+        if matches!(self.operation.as_str(), DIFF_PATCH_PATHS | LFS_INVENTORY)
             && (self.repository_id.is_none() || self.expected_binding_generation.unwrap_or(0) == 0)
         {
-            return Err(invalid(
-                "diff.patch.paths requires repository_id and a positive expected_binding_generation",
-            ));
+            return Err(invalid(&format!(
+                "{} requires repository_id and a positive expected_binding_generation",
+                self.operation
+            )));
         }
         Ok(())
     }

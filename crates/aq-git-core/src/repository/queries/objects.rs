@@ -16,6 +16,7 @@ impl RepositoryManager {
             "tree" => self.query_tree(b, p),
             "diff" => self.query_diff(b, p),
             "blob" => self.query_blob(b, p),
+            aq_git_protocol::LFS_INVENTORY => self.query_lfs_inventory(b, p),
             _ => Err(Error::new("unsupported_feature", "Unknown query")),
         }
     }
@@ -227,6 +228,52 @@ impl RepositoryManager {
             Err(e) => return Err(e),
         };
         Ok(json!({"oid":typed(&current),"size":content.len(),"content_base64":base64(&content)}))
+    }
+    fn query_lfs_inventory(&self, b: &Binding, p: &Value) -> Result<Value> {
+        if !b.allow_lfs() {
+            return Err(Error::new(
+                "unsupported_feature",
+                "LFS inspection is disabled by feature_profile no_attributes_v1",
+            ));
+        }
+        let pool = self.pool_path(&b.repository_id);
+        let commit = oid(p, "commit")?;
+        let (kind, bytes) = self.readers.object(&self.runner, &pool, &commit, 65536)?;
+        if kind != "commit" {
+            return Err(Error::new("invalid_request", "Expected commit object"));
+        }
+        let tree = bytes
+            .strip_prefix(b"tree ")
+            .and_then(|rest| rest.get(..40))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .filter(|hex| {
+                hex.len() == 40
+                    && hex
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .ok_or_else(|| Error::new("git_failed", "Malformed commit object"))?
+            .to_owned();
+        let mut git_run = |args: &[String], stdin: &[u8]| -> Result<Vec<u8>> {
+            let output =
+                self.runner
+                    .run_with(&pool, args, stdin, &[], self.runner.limits.timeout)?;
+            if !output.status.success() {
+                return Err(Error::new("git_failed", "Git command failed")
+                    .details(json!({"exit_code": output.status.code()})));
+            }
+            Ok(output.stdout)
+        };
+        let mut read_blob = |blob_oid: &str, limit: usize| -> Result<Vec<u8>> {
+            let (kind, bytes) = self.readers.object(&self.runner, &pool, blob_oid, limit)?;
+            if kind != "blob" {
+                return Err(Error::new("git_failed", "Expected blob object"));
+            }
+            Ok(bytes)
+        };
+        let inventory =
+            crate::lfs::inspect_tree(&pool, &commit, true, &mut git_run, &mut read_blob)?;
+        Ok(inventory.to_json(&b.repository_id, b.binding_generation, &commit, &tree))
     }
     fn query_diff(&self, b: &Binding, p: &Value) -> Result<Value> {
         let id = &b.repository_id;

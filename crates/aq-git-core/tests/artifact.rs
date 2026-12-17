@@ -531,3 +531,81 @@ fn whitespace_metadata_survives_export_import_and_worker_checkout() {
         attributes.as_bytes()
     );
 }
+
+#[test]
+fn lfs_pointers_survive_export_import_and_worker_inventory() {
+    let attributes = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 4096\n",
+        "d".repeat(64)
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let remote = temp.path().join("remote");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-b", "main"]);
+    fs::write(remote.join("file"), "one\n").unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "one"]);
+    let first = git(&remote, &["rev-parse", "HEAD"]);
+    fs::write(remote.join(".gitattributes"), attributes).unwrap();
+    fs::write(remote.join("asset.bin"), &pointer).unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "two"]);
+    let second = git(&remote, &["rev-parse", "HEAD"]);
+
+    let source = crate::service_fixture::open(temp.path().join("source")).unwrap();
+    let receiver = crate::service_fixture::open(temp.path().join("receiver")).unwrap();
+    let repo = uuid::Uuid::new_v4().to_string();
+    run(
+        &source,
+        request(
+            &repo,
+            "repo.register",
+            json!({"identity":"same-repository","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main"],"feature_profile":"lfs_v1"}),
+        ),
+    );
+    run(&source, request(&repo, "repo.sync", json!({})));
+    let retained = run(
+        &source,
+        request(&repo, "repo.retain_ref", json!({"ref": "refs/heads/main"})),
+    );
+    let export = run(
+        &source,
+        request(
+            &repo,
+            "artifact.export",
+            json!({"source":oid(&second),"base":oid(&first),"retention_handle":retained["retention_handle"]}),
+        ),
+    );
+    run(
+        &receiver,
+        request(
+            &repo,
+            "repo.register",
+            json!({"identity":"same-repository","mode":"worker","binding_generation":1,"feature_profile":"lfs_v1"}),
+        ),
+    );
+    let f = Fixture {
+        _temp: temp,
+        source,
+        receiver,
+        repo: repo.clone(),
+        first,
+        second: second.clone(),
+        source_handle: retained["retention_handle"].as_str().unwrap().to_owned(),
+    };
+    let (handle, _) = f.stage(&export);
+    run(&f.receiver, f.import(&handle));
+    let inv = run(
+        &f.receiver,
+        request(
+            &repo,
+            aq_git_protocol::LFS_INVENTORY,
+            json!({"commit": oid(&second)}),
+        ),
+    );
+    assert_eq!(
+        inv["totals"],
+        json!({"entries": 1, "unique_objects": 1, "unique_bytes": 4096})
+    );
+}

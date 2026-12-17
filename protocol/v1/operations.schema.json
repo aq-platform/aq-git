@@ -151,7 +151,13 @@
         "allow_file_transport": {
           "type": "boolean"
         },
-        "feature_profile": {}
+        "feature_profile": {
+          "enum": [
+            null,
+            "no_attributes_v1",
+            "lfs_v1"
+          ]
+        }
       },
       "required": [
         "identity",
@@ -214,7 +220,13 @@
         "allow_file_transport": {
           "type": "boolean"
         },
-        "feature_profile": {},
+        "feature_profile": {
+          "enum": [
+            null,
+            "no_attributes_v1",
+            "lfs_v1"
+          ]
+        },
         "repository_id": {
           "$ref": "#/$defs/uuid"
         }
@@ -534,6 +546,18 @@
         "commit",
         "path",
         "max_bytes"
+      ]
+    },
+    "lfs_inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/oid"
+        }
+      },
+      "required": [
+        "commit"
       ]
     },
     "contains": {

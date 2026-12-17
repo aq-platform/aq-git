@@ -1,5 +1,5 @@
 use crate::{Error, Result, git::GitRunner, state::StateRoot};
-use aq_git_protocol::{DIFF_PATCH_PATHS, Request};
+use aq_git_protocol::{DIFF_PATCH_PATHS, LFS_INVENTORY, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -81,6 +81,9 @@ pub enum TargetScope {
     Prefix,
 }
 impl Binding {
+    pub(crate) fn allow_lfs(&self) -> bool {
+        self.feature_profile != json!("no_attributes_v1")
+    }
     pub fn target_scope(&self, target: &str) -> Option<TargetScope> {
         if !target.starts_with("refs/heads/") {
             return None;
@@ -295,7 +298,7 @@ impl RepositoryManager {
         self.check_binding_admission(id, None)?;
         self.binding_unfenced(id)
     }
-    fn binding_unfenced(&self, id: &str) -> Result<Binding> {
+    pub(crate) fn binding_unfenced(&self, id: &str) -> Result<Binding> {
         aq_git_protocol::validate_id(id).map_err(|e| Error::new(e.code, e.message))?;
         let mut bindings = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(binding) = bindings.get(id) {
@@ -309,10 +312,15 @@ impl RepositoryManager {
         Ok(binding)
     }
     pub fn checked_binding(&self, r: &Request) -> Result<Binding> {
-        if r.operation == DIFF_PATCH_PATHS && r.expected_binding_generation.unwrap_or(0) == 0 {
+        if matches!(r.operation.as_str(), DIFF_PATCH_PATHS | LFS_INVENTORY)
+            && r.expected_binding_generation.unwrap_or(0) == 0
+        {
             return Err(Error::new(
                 "invalid_request",
-                "diff.patch.paths requires a positive expected_binding_generation",
+                format!(
+                    "{} requires a positive expected_binding_generation",
+                    r.operation
+                ),
             ));
         }
         let b = self.binding(
@@ -358,8 +366,8 @@ impl RepositoryManager {
             "repo.binding" | "repo.inspect" | "repo.show" => Ok(serde_json::to_value(b)?),
             "repo.sync" => self.sync_shared(r, &b),
             "repo.observation" => self.observation(r, &b),
-            "inspect" | "tree" | "diff" | "diff.patch" | DIFF_PATCH_PATHS | "blob" | "contains"
-            | "batch" | "query.batch" => self.query(r, &b),
+            "inspect" | "tree" | "diff" | "diff.patch" | DIFF_PATCH_PATHS | "blob"
+            | LFS_INVENTORY | "contains" | "batch" | "query.batch" => self.query(r, &b),
             _ => Err(Error::new(
                 "unsupported_feature",
                 "Repository operation is not enabled",
@@ -373,6 +381,7 @@ mod registration;
 mod sync;
 pub use queries::{
     BLOB_MAX_BYTES, DIFF_PATCH_MAX_BYTES, DIFF_PATCH_MAX_PATHS, DIFF_PATCH_PATH_BYTES,
+    LFS_INVENTORY_MAX_BYTES,
 };
 pub use registration::validate_sensitive_input;
 
@@ -388,6 +397,7 @@ pub const OPERATIONS: &[&str] = &[
     "diff.patch",
     DIFF_PATCH_PATHS,
     "blob",
+    LFS_INVENTORY,
     "contains",
     "query.batch",
 ];
@@ -430,6 +440,7 @@ fn validate_parameters(r: &Request) -> Result<()> {
         "diff.patch" => &["base", "target", "max_bytes"],
         DIFF_PATCH_PATHS => &["base", "target", "paths", "selection_sha256", "max_bytes"],
         "blob" => &["commit", "path", "max_bytes"],
+        LFS_INVENTORY => &["commit"],
         "contains" => &["ancestor", "descendant"],
         "batch" | "query.batch" => &["items"],
         _ => {

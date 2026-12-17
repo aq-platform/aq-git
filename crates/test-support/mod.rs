@@ -29,6 +29,30 @@ pub fn executable() -> &'static Path {
     })
 }
 
+pub fn git_lfs_executable() -> &'static Path {
+    static GIT_LFS: OnceLock<PathBuf> = OnceLock::new();
+    GIT_LFS.get_or_init(|| {
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        let candidates = std::env::var_os("AQ_GIT_TEST_GIT_LFS")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(std::env::split_paths(&search_path).map(|dir| dir.join("git-lfs")))
+            .chain(["/usr/local/bin/git-lfs", "/usr/bin/git-lfs"].map(PathBuf::from));
+        for path in candidates {
+            if let Ok(path) = path.canonicalize()
+                && let Ok(metadata) = path.metadata()
+                && metadata.is_file()
+                && metadata.permissions().mode() & 0o111 != 0
+            {
+                return path;
+            }
+        }
+        panic!(
+            "git-lfs not found: install pinned official git-lfs or set AQ_GIT_TEST_GIT_LFS; tried AQ_GIT_TEST_GIT_LFS, PATH, /usr/local/bin/git-lfs, /usr/bin/git-lfs"
+        );
+    })
+}
+
 /// Substitute a shell-quoted absolute executable into a generated fixture script.
 pub fn script(template: impl AsRef<str>) -> String {
     let quoted = format!(

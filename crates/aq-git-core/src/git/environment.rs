@@ -18,6 +18,7 @@ pub fn configure(command: &mut Command) {
         .env("GIT_CONFIG_COUNT", "0");
     for config in [
         "core.hooksPath=/dev/null",
+        "core.attributesFile=/dev/null",
         "core.fsmonitor=false",
         "gc.auto=0",
         "pack.threads=2",
@@ -28,6 +29,10 @@ pub fn configure(command: &mut Command) {
         "core.fsync=objects,reference",
         "core.fsyncMethod=fsync",
         "protocol.ext.allow=never",
+        "filter.lfs.process=",
+        "filter.lfs.clean=",
+        "filter.lfs.smudge=",
+        "filter.lfs.required=false",
         "credential.helper=",
         "core.askPass=",
         "core.pager=cat",

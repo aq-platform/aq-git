@@ -1023,3 +1023,71 @@ fn try_refs_are_never_published() {
     }
     assert_eq!(origin_refs(), origin_before);
 }
+
+#[test]
+fn retained_task_branch_push_exposes_lfs_inventory_and_capabilities() {
+    let f = Fixture::new();
+    let caps = rpc(
+        &f.json_socket,
+        json!({"protocol_version":1,"request_id":"caps","operation":"capabilities","params":{}}),
+    );
+    assert_eq!(caps["ok"], true, "{caps}");
+    let ops = caps["result"]["operations"].as_array().unwrap();
+    assert!(ops.contains(&json!(aq_git_protocol::LFS_INVENTORY)));
+    assert_eq!(caps["result"]["git"]["lfs"]["pointer_discovery"], true);
+    assert_eq!(caps["result"]["git"]["lfs"]["smudge"], false);
+    assert!(
+        caps["result"]["git"]["feature_profiles"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lfs_v1"))
+    );
+
+    let grant = f.grant();
+    let worker = f.clone_main("lfs-worker", &grant);
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1048576\n",
+        "e".repeat(64)
+    );
+    std::fs::create_dir_all(worker.join("design")).unwrap();
+    std::fs::write(
+        worker.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(worker.join("design/brand logo.bin"), &pointer).unwrap();
+    let task_commit = f.commit(&worker, "design/brand logo.bin", &pointer);
+    f.ok(
+        &worker,
+        &grant,
+        &["push", "-q", "origin", "HEAD:refs/heads/aq/task-1"],
+    );
+
+    let shown = f.ref_show("refs/heads/aq/task-1");
+    assert_eq!(shown, oid(&task_commit));
+
+    let inv = rpc(
+        &f.json_socket,
+        json!({
+            "protocol_version": 1,
+            "request_id": "lfs-inv",
+            "operation": aq_git_protocol::LFS_INVENTORY,
+            "repository_id": f.repository,
+            "expected_binding_generation": 1,
+            "params": {"commit": shown}
+        }),
+    );
+    assert_eq!(inv["ok"], true, "{inv}");
+    assert_eq!(inv["result"]["repository_id"], f.repository);
+    assert_eq!(inv["result"]["binding_generation"], 1);
+    assert_eq!(
+        inv["result"]["entries"][0]["path"],
+        json!({"encoding": "utf8", "value": "design/brand logo.bin"})
+    );
+    assert_eq!(inv["result"]["entries"][0]["sha256"], "e".repeat(64));
+    assert_eq!(inv["result"]["entries"][0]["size"], 1048576);
+    assert_eq!(
+        inv["result"]["totals"],
+        json!({"entries": 1, "unique_objects": 1, "unique_bytes": 1048576})
+    );
+}

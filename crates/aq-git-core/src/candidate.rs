@@ -498,7 +498,7 @@ impl CandidateBuild<'_> {
         if output.status.success() {
             let tree = std::str::from_utf8(tree)
                 .map_err(|_| Error::new("git_failed", "invalid merge tree OID"))?;
-            Ok(Some(self.service.create_commit(
+            let merged = self.service.create_commit(
                 path,
                 crate::workspace::CommitTree {
                     tree,
@@ -507,7 +507,9 @@ impl CandidateBuild<'_> {
                     author: None,
                     operation: cid,
                 },
-            )?))
+            )?;
+            self.service.validate_tree_features(self.repo, &merged)?;
+            Ok(Some(merged))
         } else {
             let (paths, truncated, count) = bounded_conflict_paths(fields);
             candidate.conflicting_paths = paths;
