@@ -277,7 +277,7 @@ fn lfs_malformed_noncanonical_inconsistent_filter_and_endpoint_override_fail_clo
     let sha_a = "a".repeat(64);
     let sha_b = "b".repeat(64);
 
-    let mut commit_branch = |branch: &str, files: Vec<(&str, Vec<u8>)>| -> String {
+    let commit_branch = |branch: &str, files: Vec<(&str, Vec<u8>)>| -> String {
         git(&remote, &["checkout", "--orphan", branch]);
         let _ = git(&remote, &["rm", "-rf", "--ignore-unmatch", "."]);
         for (rel, content) in files {
@@ -688,6 +688,51 @@ fn lfs_official_client_pointer_and_history_roundtrip() {
 }
 
 #[test]
+fn lfs_official_client_strict_parser_accepts_canonical_and_rejects_invalid_pointers() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let canonical = pointer(&"a".repeat(64), 1048576);
+    let cases = [
+        (canonical.clone(), 0),
+        (pointer(&"a".repeat(64), 0), 2),
+        ("ordinary content\n".into(), 1),
+        (canonical.replace('\n', "\r\n"), 2),
+        (canonical.replace("size 1048576", "size 01048576"), 2),
+        (canonical.replace("sha256:", "sha512:"), 1),
+    ];
+    for (bytes, expected_code) in cases {
+        let mut child = Command::new(crate::test_git::git_lfs_executable())
+            // No repository configuration or endpoint can be consulted here.
+            .current_dir(temp.path())
+            .args(["pointer", "--check", "--strict", "--stdin"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(bytes.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(expected_code), "{output:?}");
+        assert_eq!(
+            parse_pointer(bytes.as_bytes(), b"asset.bin", &"b".repeat(40)).is_ok(),
+            expected_code == 0
+        );
+    }
+}
+
+#[test]
 fn lfs_no_code_execution_from_hooks_global_attrs_or_filters() {
     let t = tempfile::tempdir().unwrap();
     let remote = t.path().join("remote");
@@ -733,6 +778,32 @@ fn lfs_no_code_execution_from_hooks_global_attrs_or_filters() {
             evil_script.to_str().unwrap(),
         ],
     );
+    let external_attributes = t.path().join("external-attributes");
+    fs::write(&external_attributes, "* filter=evil diff=evil merge=evil\n").unwrap();
+    git(
+        &pool,
+        &[
+            "config",
+            "core.attributesFile",
+            external_attributes.to_str().unwrap(),
+        ],
+    );
+    git(
+        &pool,
+        &[
+            "config",
+            "filter.evil.process",
+            evil_script.to_str().unwrap(),
+        ],
+    );
+    git(
+        &pool,
+        &["config", "merge.lfs.driver", evil_script.to_str().unwrap()],
+    );
+    git(
+        &pool,
+        &["config", "diff.lfs.command", evil_script.to_str().unwrap()],
+    );
     fs::create_dir_all(pool.join("hooks")).unwrap();
     fs::copy(&evil_script, pool.join("hooks/post-checkout")).unwrap();
 
@@ -748,4 +819,31 @@ fn lfs_no_code_execution_from_hooks_global_attrs_or_filters() {
         !marker.exists(),
         "external filter or hook must never execute"
     );
+}
+
+#[test]
+fn lfs_official_client_missing_is_an_actionable_failure_not_a_skip() {
+    let temp = tempfile::tempdir().unwrap();
+    let remote = temp.path().join("remote");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-b", "main"]);
+    fs::write(remote.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    fs::write(remote.join("asset.bin"), pointer(&"a".repeat(64), 10)).unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "pointer"]);
+    let commit = git(&remote, &["rev-parse", "HEAD"]);
+    let (mut service, id) =
+        register_and_sync(temp.path(), &remote, &["refs/heads/main"], json!("lfs_v1"));
+    service.repositories.runner = service
+        .repositories
+        .runner
+        .clone()
+        .with_lfs_executable(temp.path().join("missing-git-lfs"))
+        .unwrap();
+    let error = service
+        .execute(lfs_request(&id, &commit, Some(1)))
+        .error
+        .unwrap();
+    assert_eq!(error.code, "unsupported_feature");
+    assert_eq!(error.details["reason"], "lfs_client_unavailable");
 }

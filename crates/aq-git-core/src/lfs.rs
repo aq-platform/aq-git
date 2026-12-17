@@ -1,8 +1,8 @@
 //! Read-only Git LFS pointer inspection and per-revision asset discovery.
 //!
 //! Uses Git's effective attributes at the exact committed tree (`git check-attr --source`)
-//! and strict canonical Git LFS v1 pointer parsing. Never executes clean/smudge filters,
-//! hooks, external commands, global attributes, or `.lfsconfig` endpoint overrides.
+//! and the official Git LFS strict pointer parser. Never executes clean/smudge filters,
+//! hooks, repository-selected commands, global attributes, or `.lfsconfig` endpoint overrides.
 
 use crate::{Error, Result, operations::wire_oid};
 use serde_json::{Value, json};
@@ -267,6 +267,16 @@ pub fn parse_pointer(bytes: &[u8], path: &[u8], blob_oid: &str) -> Result<LfsPoi
             "LFS pointer must declare both oid and size",
         ));
     };
+    // The official client encodes a zero-length object as empty content, so a
+    // textual size-zero pointer is never canonical.
+    if size == 0 {
+        return Err(pointer_error(
+            path,
+            blob_oid,
+            "noncanonical_empty_object",
+            "Zero-length LFS objects must use empty content instead of a textual pointer",
+        ));
+    }
     let canonical = format!("version {LFS_POINTER_VERSION}\noid sha256:{sha256}\nsize {size}\n");
     if bytes != canonical.as_bytes() {
         return Err(pointer_error(
@@ -296,8 +306,9 @@ pub(crate) fn inspect_tree(
     repo_dir: &Path,
     commit: &str,
     allow_lfs: bool,
-    git_run: &mut dyn FnMut(&[String], &[u8]) -> Result<Vec<u8>>,
-    read_blob: &mut dyn FnMut(&str, usize) -> Result<Vec<u8>>,
+    runner: &crate::git::GitRunner,
+    git_run: &mut impl FnMut(&[String], &[u8]) -> Result<Vec<u8>>,
+    read_blob: &mut impl FnMut(&str, usize) -> Result<Vec<u8>>,
 ) -> Result<LfsInventory> {
     let entries_raw = git_run(&["ls-tree".into(), "-rz".into(), commit.into()], &[])?;
     let mut seen_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -425,6 +436,14 @@ pub(crate) fn inspect_tree(
             Err(error) => return Err(error),
         };
         let ptr = parse_pointer(&blob, &entry.path, &entry.blob_oid)?;
+        if !runner.check_lfs_pointer(&blob)? {
+            return Err(pointer_error(
+                &entry.path,
+                &entry.blob_oid,
+                "noncanonical_pointer",
+                "Official Git LFS parser rejected the tracked pointer; re-track the source asset",
+            ));
+        }
         if let Some(&existing_size) = objects.get(&ptr.sha256) {
             if existing_size != ptr.size {
                 return Err(Error::new(
@@ -547,6 +566,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_tree_paths_have_a_distinct_actionable_error() {
+        for path in [
+            b"".as_slice(),
+            b"/root",
+            b"../asset",
+            b"a/../asset",
+            b".git/config",
+            b"a/.GIT/config",
+            b"a//asset",
+            b"a/.",
+            b"a\0b",
+        ] {
+            let error = validate_tree_path(path).unwrap_err();
+            assert_eq!(error.code, "invalid_path");
+            assert_eq!(error.details["reason"], "invalid_path_component");
+        }
+        assert!(validate_tree_path(b"design/brand logo.bin").is_ok());
+        assert!(validate_tree_path(b"design/asset-\xff.bin").is_ok());
+    }
+
+    #[test]
     fn canonical_pointer_parses_and_noncanonical_fails() {
         let oid = "a".repeat(64);
         let oid_ref = oid.as_str();
@@ -561,9 +601,9 @@ mod tests {
             format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 0\n");
         assert_eq!(
             parse_pointer(zero.as_bytes(), b"empty.bin", &"b".repeat(40))
-                .unwrap()
-                .size,
-            0
+                .unwrap_err()
+                .code,
+            "lfs_pointer_invalid"
         );
 
         let upper = "A".repeat(64);

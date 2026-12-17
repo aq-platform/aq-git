@@ -1,0 +1,13 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs-client-unavailable-example",
+  "ok": false,
+  "error": {
+    "code": "unsupported_feature",
+    "message": "Official Git LFS client unavailable or changed; configure its absolute path and restart",
+    "details": {
+      "reason": "lfs_client_unavailable"
+    },
+    "retry": "manual"
+  }
+}

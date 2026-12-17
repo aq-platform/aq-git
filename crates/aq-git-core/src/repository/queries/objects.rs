@@ -285,8 +285,14 @@ impl RepositoryManager {
             }
             Ok(bytes)
         };
-        let inventory =
-            crate::lfs::inspect_tree(&pool, &commit, true, &mut git_run, &mut read_blob)?;
+        let inventory = crate::lfs::inspect_tree(
+            &pool,
+            &commit,
+            true,
+            &self.runner,
+            &mut git_run,
+            &mut read_blob,
+        )?;
         Ok(inventory.to_json(&b.repository_id, b.binding_generation, &commit, &tree))
     }
     fn query_diff(&self, b: &Binding, p: &Value) -> Result<Value> {

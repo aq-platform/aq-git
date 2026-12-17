@@ -150,16 +150,16 @@ impl RepositoryService {
         let pool = self.repositories.pool_path(repo);
         let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(&pool, args, stdin);
         let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
-            let (kind, bytes) =
-                self.repositories
-                    .readers
-                    .object(&self.repositories.runner, &pool, oid, limit)?;
-            if kind != "blob" {
-                return Err(Error::new("git_failed", "Expected blob object"));
-            }
-            Ok(bytes)
+            self.repositories.read_blob(repo, oid, limit)
         };
-        crate::lfs::inspect_tree(&pool, commit, allow_lfs, &mut git_run, &mut read_blob)?;
+        crate::lfs::inspect_tree(
+            &pool,
+            commit,
+            allow_lfs,
+            &self.repositories.runner,
+            &mut git_run,
+            &mut read_blob,
+        )?;
         Ok(())
     }
     pub(crate) fn validate_tree_at(&self, repo: &str, path: &Path, commit: &str) -> Result<()> {
@@ -179,7 +179,14 @@ impl RepositoryService {
             }
             self.run_git_at(path, &["cat-file".into(), "blob".into(), oid.into()], &[])
         };
-        crate::lfs::inspect_tree(path, commit, allow_lfs, &mut git_run, &mut read_blob)?;
+        crate::lfs::inspect_tree(
+            path,
+            commit,
+            allow_lfs,
+            &self.repositories.runner,
+            &mut git_run,
+            &mut read_blob,
+        )?;
         Ok(())
     }
 }

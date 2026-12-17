@@ -73,6 +73,16 @@ fn validate_query_options(r: &Request) -> Result<()> {
     Ok(())
 }
 impl RepositoryManager {
+    /// Read bounded pointer/attribute bytes without exposing the persistent reader pool.
+    pub(crate) fn read_blob(&self, repo: &str, oid: &str, limit: usize) -> Result<Vec<u8>> {
+        let (kind, bytes) = self
+            .readers
+            .object(&self.runner, &self.pool_path(repo), oid, limit)?;
+        if kind != "blob" {
+            return Err(Error::new("git_failed", "Expected blob object"));
+        }
+        Ok(bytes)
+    }
     pub fn invalidate(&self, repo: &str) {
         let prefix = format!("{repo}:");
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());

@@ -21,22 +21,8 @@ jobs:
         run: python3 scripts/build-budget.py
       - name: Install remote fixture dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openssh-server openssl python3 curl ca-certificates
-      - name: Install pinned official Git LFS
-        env:
-          GIT_LFS_VERSION: "3.6.1"
-          GIT_LFS_SHA256: "2138d2e405a12f1a088272e06790b76699b79cb90d0317b77aafaf35de908d76"
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          archive="git-lfs-linux-amd64-v${GIT_LFS_VERSION}.tar.gz"
-          curl -fsSL --retry 3 "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/${archive}" -o "${tmp}/${archive}"
-          echo "${GIT_LFS_SHA256}  ${tmp}/${archive}" | sha256sum -c -
-          tar -xzf "${tmp}/${archive}" -C "${tmp}"
-          bin="$(find "${tmp}" -maxdepth 2 -type f -name git-lfs -perm -111 | head -n 1)"
-          test -n "${bin}"
-          sudo install -m 0755 "${bin}" /usr/local/bin/git-lfs
-          git-lfs version | grep -Fq "git-lfs/${GIT_LFS_VERSION}"
+      - name: Install verified pinned Git clients
+        uses: ./.github/actions/setup-git-clients
       - name: Tool versions
         run: |
           rustc --version

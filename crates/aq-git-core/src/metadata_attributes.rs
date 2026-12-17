@@ -88,6 +88,7 @@ fn split_rule(line: &str) -> Option<(&str, &str)> {
     Some((pattern, line[end..].trim()))
 }
 
+#[cfg(test)]
 pub(crate) fn whitespace_only(bytes: &[u8]) -> bool {
     validate_attributes(bytes, false, b".gitattributes").is_ok()
 }
