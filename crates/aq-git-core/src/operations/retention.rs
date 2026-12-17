@@ -55,6 +55,14 @@ fn pending_import(record: &RetentionRecord, handle: &str, creation: &OperationRe
 
 impl RepositoryService {
     pub(crate) fn pin(&self, pin: Pin<'_>) -> Result<()> {
+        self.pin_with_lfs(pin, None)
+    }
+
+    pub(crate) fn pin_with_lfs(
+        &self,
+        pin: Pin<'_>,
+        lfs: Option<&crate::lfs::retention::Coverage>,
+    ) -> Result<()> {
         let Pin {
             repo,
             generation,
@@ -70,9 +78,15 @@ impl RepositoryService {
                 ));
             }
             self.verify_retention_refs(&existing)?;
+            if let Some(coverage) = lfs {
+                self.save_lfs_coverage(repo, handle, coverage)?;
+            }
             return Ok(());
         }
         self.harden_retained_objects(repo, refs)?;
+        if let Some(coverage) = lfs {
+            self.save_lfs_coverage(repo, handle, coverage)?;
+        }
         for reference in refs {
             self.pin_ref(repo, reference)?;
         }

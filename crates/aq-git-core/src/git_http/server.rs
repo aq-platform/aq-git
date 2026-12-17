@@ -1,6 +1,8 @@
+mod source;
+
 use super::{
     GitHttpLimits, Grant, MAIN_REF, TASK_PREFIX, TRY_PREFIX,
-    hook::{GIT_ENV, GRANT_ENV, HOOK_MARKER},
+    hook::{APPROVED_SOURCE_ENV, GIT_ENV, GRANT_ENV, HOOK_MARKER},
     http::{self, ChunkedWriter, Head, HttpError},
 };
 use crate::{Error, Result, git::DeadlineScope, service::RepositoryService};
@@ -254,6 +256,7 @@ impl Shared {
             reader,
         };
         match (head.method.as_str(), &segments[1..]) {
+            (_, ["aq-lfs", route @ ..]) => self.exchange_lfs(body, out, &grant, route),
             ("GET", ["info", "refs"]) => {
                 let service = head
                     .query
@@ -558,6 +561,8 @@ impl Shared {
         let RequestBody { head, reader } = body;
         Self::check_content_type(head, "receive-pack")?;
         let svc = &*self.service;
+        let lock = RepositoryService::lock(&svc.mutation_locks, &grant.repository);
+        let _mutation = crate::git::lock_with_deadline(&lock)?;
         let lifecycle = svc.repositories.repository_lifecycle(&grant.repository);
         let _lease = crate::git::read_with_deadline(&lifecycle)?;
         let pool = self.prepare(grant)?;
@@ -574,6 +579,10 @@ impl Shared {
             serde_json::to_string(grant).map_err(Error::from)?,
         );
         command.env(GIT_ENV, &svc.repositories.runner.git);
+        if let Some(scope) = source::Scope::parse(head, grant)? {
+            let approved = self.approved_push(grant, &scope)?;
+            command.env(APPROVED_SOURCE_ENV, approved);
+        }
         let run = self.run_buffered(command, &mut body, self.max_output());
         drop(body);
         let run = run?;

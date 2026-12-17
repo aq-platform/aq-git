@@ -266,8 +266,29 @@ impl CheckpointOperation<'_> {
     fn retain_source(&self, w: &WorkspaceRecord, checkpoint: &CheckpointRecord) -> Result<()> {
         let op = self.op;
         let repo = self.repo;
-        self.service
-            .validate_parent_tree_at(repo, &w.path, &checkpoint.source)?;
+        let coverage = self.service.lfs_coverage(
+            &w.path,
+            Some(&w.base),
+            [&checkpoint.source],
+            self.service
+                .repositories
+                .binding_unfenced(repo)?
+                .allow_lfs(),
+        )?;
+        self.service.record_pending_lfs(op, &coverage)?;
+        let store = crate::lfs::store::object_dir(repo);
+        let workspace_objects =
+            std::path::PathBuf::from(format!("workspaces/{}/.git/lfs/objects", w.workspace_id));
+        for (digest, &size) in &coverage.objects {
+            match crate::lfs::store::open_durable(&self.service.root, &store, digest, size) {
+                Ok(_) => continue,
+                Err(error) if crate::lfs::store::unavailable(&error) => {}
+                Err(error) => return Err(error),
+            }
+            let mut file =
+                crate::lfs::store::open(&self.service.root, &workspace_objects, digest, size)?;
+            crate::lfs::store::install(self.service, &store, digest, size, &mut file)?;
+        }
         // Transfer the private source closure into the node pool before retention acknowledgement.
         self.service.repositories.git(
             repo,
@@ -281,16 +302,19 @@ impl CheckpointOperation<'_> {
         )?;
         self.service
             .validate_parent_tree_features(repo, &checkpoint.source)?;
-        self.service.pin(operations::Pin {
-            repo,
-            generation: self.generation,
-            handle: op,
-            resource: "checkpoint",
-            refs: vec![RetentionRef {
-                name: format!("refs/aq-git/checkpoints/{op}"),
-                oid: checkpoint.source.clone(),
-            }],
-        })?;
+        self.service.pin_with_lfs(
+            operations::Pin {
+                repo,
+                generation: self.generation,
+                handle: op,
+                resource: "checkpoint",
+                refs: vec![RetentionRef {
+                    name: format!("refs/aq-git/checkpoints/{op}"),
+                    oid: checkpoint.source.clone(),
+                }],
+            },
+            Some(&coverage),
+        )?;
         self.service.root.acquire_dependency(op, &w.workspace_id)?;
         Ok(())
     }

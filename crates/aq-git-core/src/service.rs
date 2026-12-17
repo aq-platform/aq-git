@@ -66,6 +66,7 @@ impl RepositoryService {
                 probe_registered_git(&root, &repositories.runner)?;
             }
             repositories.recover_bindings()?;
+            crate::lfs::store::recover_uploads(&root)?;
         }
         Ok(Self {
             repositories,
@@ -417,7 +418,7 @@ impl RepositoryService {
                 "lfs_inventory_bytes":crate::repository::LFS_INVENTORY_MAX_BYTES,"lfs_pointer_bytes":crate::lfs::LFS_POINTER_MAX_BYTES,
                 "attribute_files_per_tree":crate::lfs::MAX_ATTRIBUTE_FILES,"attribute_file_bytes":crate::lfs::MAX_ATTRIBUTE_FILE_BYTES,
                 "artifact":self.artifact_limits().map(|v|serde_json::to_value(v).unwrap_or(Value::Null)).unwrap_or_else(|e|json!({"configuration_error":e.code}))},
-            "git":{"object_formats":["sha1"],"persistent_object_readers":true,"checkout_profile":"no_attributes_v1","metadata_attributes":["whitespace_diagnostics_v1","lfs_pointers_v1"],"feature_profiles":["no_attributes_v1","lfs_v1"],"lfs":{"pointer_discovery":true,"smudge":false,"fetch":true,"read":"verified_raw_v1","push":false},"checkpoint_author":true,"direct_submodules":"committed_declarations_v1","gitlink_protection":"authorized_pin_update_v1","historical_child_retention":"authorized_commit_v1","credential_profiles":true,"credential_profile_labels":credential_profile_labels,"credential_profile_config":credential_profile_config,"verification":git_verification,"process_limits":self.repositories.runner.limits(),
+            "git":{"object_formats":["sha1"],"persistent_object_readers":true,"checkout_profile":"no_attributes_v1","metadata_attributes":["whitespace_diagnostics_v1","lfs_pointers_v1"],"feature_profiles":["no_attributes_v1","lfs_v1"],"lfs":{"pointer_discovery":true,"smudge":false,"fetch":true,"read":"verified_raw_v1","push":false,"source_exchange":"verified_range_v1"},"checkpoint_author":true,"direct_submodules":"committed_declarations_v1","gitlink_protection":"authorized_pin_update_v1","historical_child_retention":"authorized_commit_v1","credential_profiles":true,"credential_profile_labels":credential_profile_labels,"credential_profile_config":credential_profile_config,"verification":git_verification,"process_limits":self.repositories.runner.limits(),
                 "unsupported_features":["shallow","partial","submodules","lfs_push","attributes","signing","pruning"]},
             "publication":{"target_prefixes":true,"update_modes":["fast_forward","replace"],"ref_delete":true,"rejection_classes":crate::publication::rejection::RejectionClass::ALL},
             "capability_tokens":[crate::publication::rejection::CLASSIFICATION_CAPABILITY],

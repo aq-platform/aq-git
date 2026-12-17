@@ -253,14 +253,17 @@ impl RepositoryService {
     fn maintain_pool(&self, r: &Request, repo: &str) -> Result<Value> {
         let p: Maintenance = serde_json::from_value(r.params.clone())?;
         let kind = p.kind.as_deref().unwrap_or("indexes");
-        if !["indexes", "repack"].contains(&kind) {
+        if !["indexes", "repack", "lfs"].contains(&kind) {
             return Err(Error::new(
                 "unsupported_feature",
-                "only non-pruning index/repack maintenance is enabled",
+                "expected indexes, repack or lfs maintenance",
             ));
         }
         let lifecycle = self.repositories.repository_lifecycle(repo);
         let _drain = crate::git::write_with_deadline(&lifecycle)?;
+        if kind == "lfs" {
+            return self.collect_lfs(repo);
+        }
         self.repositories.invalidate(repo);
         if kind == "repack" {
             self.repositories

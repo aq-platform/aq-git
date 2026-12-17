@@ -52,6 +52,11 @@ jobs:
           output="$(cargo test -p aq-git-cli --test scenario --locked lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket)"
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
+      - name: Retained Git LFS source exchange with official clients
+        run: |
+          set -euo pipefail
+          cargo test -p aq-git-core --test artifact --locked lfs_range
+          cargo test -p aq-git-cli --test process --locked source_exchange
       - run: scripts/check-all
       - run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'

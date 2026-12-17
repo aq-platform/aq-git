@@ -70,6 +70,16 @@ struct Export {
 #[serde(deny_unknown_fields)]
 struct Import {
     artifact_handle: String,
+    #[serde(default)]
+    attempt_id: Option<String>,
+    #[serde(default)]
+    base: Option<ObjectId>,
+    #[serde(default)]
+    source: Option<ObjectId>,
+    #[serde(default)]
+    task_ref: Option<String>,
+    #[serde(default)]
+    try_ref: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferRecord {
@@ -82,9 +92,10 @@ pub struct TransferRecord {
 mod bundle;
 mod export;
 mod import;
+pub(crate) mod lfs;
 mod pool;
 mod quarantine;
-use crate::repository::Binding;
+use crate::{lfs::retention::Coverage, repository::Binding};
 use bundle::{bundle_header, validate_manifest};
 fn open_file(path: &Path) -> Result<File> {
     let f = OpenOptions::new()

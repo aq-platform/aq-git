@@ -131,14 +131,26 @@ impl RepositoryService {
                 "candidate creation is no longer pending",
             ));
         }
+        let coverage = self.lfs_coverage(
+            &self.repositories.pool_path(&c.repository_id),
+            Some(&c.base),
+            c.refs.iter().map(|reference| &reference.oid),
+            self.repositories
+                .binding_unfenced(&c.repository_id)?
+                .allow_lfs(),
+        )?;
+        coverage.require_available(self, &c.repository_id)?;
         let Some(handle) = self.root.retention(&c.candidate_id)? else {
-            return self.pin(operations::Pin {
-                repo: &c.repository_id,
-                generation: c.binding_generation,
-                handle: &c.candidate_id,
-                resource: "candidate",
-                refs: c.refs.clone(),
-            });
+            return self.pin_with_lfs(
+                operations::Pin {
+                    repo: &c.repository_id,
+                    generation: c.binding_generation,
+                    handle: &c.candidate_id,
+                    resource: "candidate",
+                    refs: c.refs.clone(),
+                },
+                Some(&coverage),
+            );
         };
         if handle.state != crate::state::RetentionState::Active {
             return Err(Error::new(
@@ -147,6 +159,7 @@ impl RepositoryService {
             ));
         }
         validate_candidate_handle(c, &handle)?;
+        self.save_lfs_coverage(&c.repository_id, &c.candidate_id, &coverage)?;
         if handle.refs != c.refs {
             self.extend_candidate_prefix(c, handle)?;
         }

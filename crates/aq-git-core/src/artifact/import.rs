@@ -14,10 +14,43 @@ impl RepositoryService {
         uuid::Uuid::parse_str(&p.artifact_handle)
             .map_err(|_| Error::new("invalid_artifact", "artifact handle must be a UUID"))?;
         let op = operations::opid(r)?;
+        let scope = match (&p.attempt_id, &p.base, &p.source, &p.task_ref) {
+            (None, None, None, None) if p.try_ref.is_none() => None,
+            (Some(attempt), Some(base), Some(source), Some(task_ref)) => {
+                operations::id(attempt)?;
+                aq_git_protocol::validate_ref(task_ref)
+                    .map_err(|e| Error::new(e.code, e.message))?;
+                if !task_ref.starts_with(crate::git_http::TASK_PREFIX)
+                    || p.try_ref.as_ref().is_some_and(|name| {
+                        name.strip_prefix(crate::git_http::TRY_PREFIX) != Some(attempt)
+                    })
+                {
+                    return Err(Error::new(
+                        "lfs_scope_denied",
+                        "Refs differ from the granted task and attempt",
+                    ));
+                }
+                Some((operations::oid(base)?, operations::oid(source)?))
+            }
+            _ => {
+                return Err(Error::new(
+                    "invalid_request",
+                    "Expected attempt, task ref and exact candidate range",
+                ));
+            }
+        };
         let relative = format!("artifacts/incoming/{}", p.artifact_handle);
         let incoming = self.root.create_dir(&relative)?;
         operations::checked_directory(&incoming)?;
         let manifest = read_manifest(&incoming, &limits, b)?;
+        if scope.is_some_and(|range| {
+            range != (manifest.base.hex.as_str(), manifest.source.hex.as_str())
+        }) {
+            return Err(Error::new(
+                "lfs_scope_denied",
+                "Artifact is outside the granted candidate range",
+            ));
+        }
         Incoming {
             service: self,
             binding: b,
@@ -72,12 +105,18 @@ impl Incoming<'_> {
         self.check_bundle(&reference)?;
         self.ensure_pool(request)?;
         self.require_prerequisites()?;
-        if self.manifest.reference_only {
+        let coverage = if self.manifest.reference_only {
             self.check_retained_source()?;
+            self.resolve_lfs(
+                &self
+                    .service
+                    .repositories
+                    .pool_path(&self.binding.repository_id),
+            )?
         } else {
-            self.import_bundle(&reference)?;
-        }
-        self.write_receipt(reference, digest, transfer_path)
+            self.import_bundle(&reference)?
+        };
+        self.write_receipt(reference, digest, transfer_path, coverage)
     }
     fn record_intent(&self, digest: &str) -> Result<()> {
         let op = self.operation;
@@ -122,6 +161,20 @@ impl Incoming<'_> {
             ));
         }
         let mut receipt = previous.receipt;
+        let intent = self
+            .service
+            .root
+            .operation(self.operation)?
+            .ok_or_else(|| Error::new("operation_not_found", "import intent missing"))?;
+        if !intent.payload["params"]["attempt_id"].is_null() {
+            if receipt["operation_id"] != self.operation {
+                return Err(Error::new(
+                    "lfs_scope_denied",
+                    "Transfer belongs to another source operation",
+                ));
+            }
+            return Ok(receipt);
+        }
         receipt["historical"] = json!(true);
         receipt["retention_state"] = serde_json::to_value(
             self.service
@@ -311,28 +364,49 @@ impl Incoming<'_> {
         reference: String,
         digest: String,
         transfer_path: String,
+        coverage: Coverage,
     ) -> Result<Value> {
         let b = self.binding;
         let repo = &b.repository_id;
         let op = self.operation;
         let manifest = self.manifest;
         self.service.repositories.invalidate(repo);
-        self.service.pin(operations::Pin {
-            repo,
-            generation: b.binding_generation,
-            handle: &manifest.transfer_id,
-            resource: "transfer",
-            refs: vec![RetentionRef {
-                name: reference,
-                oid: manifest.source.hex.clone(),
-            }],
-        })?;
+        self.service.pin_with_lfs(
+            operations::Pin {
+                repo,
+                generation: b.binding_generation,
+                handle: &manifest.transfer_id,
+                resource: "transfer",
+                refs: vec![RetentionRef {
+                    name: reference,
+                    oid: manifest.source.hex.clone(),
+                }],
+            },
+            Some(&coverage),
+        )?;
         let installation: Value = self
             .service
             .root
             .read_json("format.json")?
             .ok_or_else(|| Error::new("state_corrupt", "missing root format"))?;
-        let receipt = json!({"receiver_installation_id":installation["installation_id"],"repository_id":repo,"binding_generation":b.binding_generation,"transfer_id":manifest.transfer_id,"source":manifest.source,"retention_handle":manifest.transfer_id,"manifest_digest":digest,"accepted_at":self.service.root.operation(op)?.ok_or_else(||Error::new("operation_not_found","import intent missing"))?.created_at,"retention_state":"active","historical":false});
+        let intent = self
+            .service
+            .root
+            .operation(op)?
+            .ok_or_else(|| Error::new("operation_not_found", "import intent missing"))?;
+        let mut receipt = json!({"receiver_installation_id":installation["installation_id"],"repository_id":repo,"binding_generation":b.binding_generation,"transfer_id":manifest.transfer_id,"source":manifest.source,"retention_handle":manifest.transfer_id,"manifest_digest":digest,"accepted_at":intent.created_at,"retention_state":"active","historical":false});
+        if let Some(attempt) = intent.payload["params"]["attempt_id"].as_str() {
+            receipt["attempt_id"] = json!(attempt);
+            receipt["operation_id"] = json!(op);
+            receipt["base"] = json!(manifest.base);
+        }
+        if !coverage.objects.is_empty() {
+            receipt["lfs"] = coverage.receipt(&json!({
+                "repository_id":repo,"binding_generation":b.binding_generation,
+                "base":manifest.base,"source":manifest.source,"operation_id":op,
+                "transfer_id":manifest.transfer_id
+            }))?;
+        }
         self.service.root.write_json(
             &transfer_path,
             &TransferRecord {
