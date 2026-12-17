@@ -140,7 +140,7 @@ pub fn validate_sensitive_input(request: &Request) -> Result<()> {
     Ok(())
 }
 fn validate_feature_profile(profile: &Value) -> Result<()> {
-    if !profile.is_null() && profile != &json!("no_attributes_v1") {
+    if !profile.is_null() && profile != &json!("no_attributes_v1") && profile != &json!("lfs_v1") {
         return Err(Error::new(
             "unsupported_feature",
             "Feature profile is not enabled",

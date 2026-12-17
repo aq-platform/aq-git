@@ -328,7 +328,7 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     }
     assert_eq!(
         operations.len(),
-        38,
+        39,
         "update fixture catalogue when operation list changes"
     );
     assert_error_examples(&root, &catalog);
@@ -392,6 +392,36 @@ fn literal_tree_entry_schema_preserves_legacy_and_requires_unambiguous_options()
     ] {
         assert!(!catalog.check(schema, &params, "operations.schema.json"));
     }
+}
+
+#[test]
+fn lfs_inventory_requires_repository_generation_and_typed_commit() {
+    let (root, catalog) = catalog();
+    let schema = &catalog.0["request.schema.json"];
+    let valid: Value = serde_json::from_slice(
+        &std::fs::read(root.join("examples/lfs-inventory.request.json")).unwrap(),
+    )
+    .unwrap();
+    let decoded = decode_request(&serde_json::to_vec(&valid).unwrap()).unwrap();
+    assert!(!decoded.is_mutation());
+    assert_eq!(decoded.operation, aq_git_protocol::LFS_INVENTORY);
+    assert!(catalog.check(schema, &valid, "request.schema.json"));
+    for field in ["repository_id", "expected_binding_generation"] {
+        let mut incomplete = valid.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(decode_request(&serde_json::to_vec(&incomplete).unwrap()).is_err());
+        assert!(!catalog.check(schema, &incomplete, "request.schema.json"));
+    }
+    let mut zero_gen = valid.clone();
+    zero_gen["expected_binding_generation"] = Value::from(0);
+    assert!(decode_request(&serde_json::to_vec(&zero_gen).unwrap()).is_err());
+    assert!(!catalog.check(schema, &zero_gen, "request.schema.json"));
+    let mut missing_commit = valid;
+    missing_commit["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("commit");
+    assert!(!catalog.check(schema, &missing_commit, "request.schema.json"));
 }
 
 #[test]

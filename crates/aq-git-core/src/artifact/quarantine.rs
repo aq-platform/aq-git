@@ -128,8 +128,16 @@ impl Incoming<'_> {
                 "base is not ancestor of source",
             ));
         }
+<<<<<<< HEAD
         self.service
             .validate_parent_tree_at(quarantine, &manifest.source.hex)?;
+=======
+        self.service.validate_tree_at(
+            &self.binding.repository_id,
+            quarantine,
+            &manifest.source.hex,
+        )?;
+>>>>>>> refs/remotes/central/main
         if directory_bytes(quarantine, limits.max_expanded_bytes)? > limits.max_expanded_bytes {
             return Err(Error::new(
                 "storage_limit",

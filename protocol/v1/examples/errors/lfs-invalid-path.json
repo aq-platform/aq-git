@@ -1,0 +1,17 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs-invalid-path-example",
+  "ok": false,
+  "error": {
+    "code": "invalid_path",
+    "message": "Invalid repository tree path",
+    "details": {
+      "path": {
+        "encoding": "hex",
+        "value": "2e2e2f657363617065"
+      },
+      "reason": "invalid_path_component"
+    },
+    "retry": "manual"
+  }
+}

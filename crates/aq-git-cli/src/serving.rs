@@ -16,6 +16,7 @@ pub(super) fn run_server(
     let service = direct_service(
         state.unwrap(),
         args.git_executable,
+        args.git_lfs_executable,
         args.credential_profiles,
     )?;
     let service = Arc::new(service);

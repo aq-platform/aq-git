@@ -14,6 +14,9 @@ fn bin() -> Command {
 fn bin_with_git(git: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_aq-git"));
     command.arg("--git-executable").arg(git);
+    if let Some(path) = std::env::var_os("AQ_GIT_TEST_GIT_LFS") {
+        command.arg("--git-lfs-executable").arg(path);
+    }
     command
 }
 fn wait_until(mut condition: impl FnMut() -> bool) {

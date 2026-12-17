@@ -159,6 +159,7 @@ impl CheckpointOperation<'_> {
                 "assignment base is not ancestor of source",
             ));
         }
+<<<<<<< HEAD
         self.service.validate_parent_tree_at(&w.path, &source)?;
         // Ordinary work keeps the base's submodule pins and metadata in every
         // new commit. A refusal records nothing and leaves HEAD and refs as is.
@@ -169,6 +170,9 @@ impl CheckpointOperation<'_> {
             &base,
             &base,
         )?;
+=======
+        self.service.validate_tree_at(self.repo, &w.path, &source)?;
+>>>>>>> refs/remotes/central/main
         let source_tree = self.commit_tree(w, &source)?;
         let c = CheckpointRecord {
             index_tree_before,
@@ -266,7 +270,11 @@ impl CheckpointOperation<'_> {
         let op = self.op;
         let repo = self.repo;
         self.service
+<<<<<<< HEAD
             .validate_parent_tree_at(&w.path, &checkpoint.source)?;
+=======
+            .validate_tree_at(repo, &w.path, &checkpoint.source)?;
+>>>>>>> refs/remotes/central/main
         // Transfer the private source closure into the node pool before retention acknowledgement.
         self.service.repositories.git(
             repo,

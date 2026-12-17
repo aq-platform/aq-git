@@ -505,3 +505,122 @@ fn advertised_handlers_refuse_unknown_parameters_before_side_effects() {
         );
     }
 }
+
+#[test]
+fn candidate_merge_recomputes_lfs_inventory_and_rejects_broken_merged_pointer() {
+    let temp = tempfile::tempdir().unwrap();
+    let remote = temp.path().join("remote");
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-b", "main"]);
+    let ptr = |ch: &str, size: u64| {
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n",
+            ch.repeat(64)
+        )
+    };
+    std::fs::create_dir_all(remote.join("design")).unwrap();
+    std::fs::write(
+        remote.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(remote.join("design/a.bin"), ptr("1", 100)).unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "base lfs"]);
+    let base = git(&remote, &["rev-parse", "HEAD"]);
+
+    // Left updates .gitattributes to override ordinary.bin and adds b.bin.
+    git(&remote, &["checkout", "-b", "left", &base]);
+    std::fs::write(
+        remote.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\nordinary.bin !filter !diff !merge text\n",
+    )
+    .unwrap();
+    std::fs::write(remote.join("design/ordinary.bin"), "plain text\n").unwrap();
+    std::fs::write(remote.join("design/b.bin"), ptr("2", 200)).unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "left"]);
+    let left = git(&remote, &["rev-parse", "HEAD"]);
+
+    // Right adds c.bin and a branch adding a .dat rule without pointers.
+    git(&remote, &["checkout", "-b", "right", &base]);
+    std::fs::write(remote.join("design/c.bin"), ptr("3", 300)).unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "right"]);
+    let right = git(&remote, &["rev-parse", "HEAD"]);
+
+    // Branch adding *.dat filter=lfs without changing bad-base, paired with raw bad.dat.
+    git(&remote, &["checkout", "-b", "rule-only", &base]);
+    std::fs::write(
+        remote.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n*.dat filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "add dat rule"]);
+    let rule_only = git(&remote, &["rev-parse", "HEAD"]);
+
+    git(&remote, &["checkout", "-b", "raw-dat", &base]);
+    std::fs::write(remote.join("design/bad.dat"), "raw non-pointer bytes\n").unwrap();
+    git(&remote, &["add", "."]);
+    git(&remote, &["commit", "-m", "raw dat"]);
+    let raw_dat = git(&remote, &["rev-parse", "HEAD"]);
+
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
+    let repo = uuid::Uuid::new_v4().to_string();
+    success(service.execute(request(
+        &repo,
+        "repo.register",
+        json!({
+            "identity": "lfs-candidate",
+            "mode": "central",
+            "remote_url": remote,
+            "allow_file_transport": true,
+            "feature_profile": "lfs_v1",
+            "allowed_refs": [
+                "refs/heads/main",
+                "refs/heads/left",
+                "refs/heads/right",
+                "refs/heads/rule-only",
+                "refs/heads/raw-dat"
+            ]
+        }),
+    )));
+    success(service.execute(request(&repo, "repo.sync", json!({}))));
+
+    let lh = retain(&service, &repo, &left);
+    let rh = retain(&service, &repo, &right);
+    let candidate = success(service.execute(request(
+        &repo,
+        "candidate.create",
+        json!({
+            "base": oid(&base),
+            "sources": [{"oid": oid(&left), "retention_handle": lh}, {"oid": oid(&right), "retention_handle": rh}],
+            "commit": {"name": "Candidate", "email": "c@example.test", "message": "merge lfs"}
+        }),
+    )));
+    assert_eq!(candidate["state"], "ready");
+    let merged_oid = candidate["candidate"].clone();
+    let inv = success(service.execute(request(
+        &repo,
+        aq_git_protocol::LFS_INVENTORY,
+        json!({"commit": merged_oid}),
+    )));
+    assert_eq!(
+        inv["totals"],
+        json!({"entries": 3, "unique_objects": 3, "unique_bytes": 600})
+    );
+
+    let r1 = retain(&service, &repo, &rule_only);
+    let r2 = retain(&service, &repo, &raw_dat);
+    let broken = service.execute(request(
+        &repo,
+        "candidate.create",
+        json!({
+            "base": oid(&base),
+            "sources": [{"oid": oid(&rule_only), "retention_handle": r1}, {"oid": oid(&raw_dat), "retention_handle": r2}],
+            "commit": {"name": "Candidate", "email": "c@example.test", "message": "broken merge lfs"}
+        }),
+    ));
+    assert_eq!(broken.error.unwrap().code, "lfs_pointer_invalid");
+}

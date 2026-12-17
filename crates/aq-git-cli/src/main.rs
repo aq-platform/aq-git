@@ -37,6 +37,10 @@ struct Args {
     listen: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/git")]
     git_executable: PathBuf,
+    /// Absolute administrator-selected official Git LFS client for pointer validation.
+    /// Defaults to git-lfs beside the selected Git executable.
+    #[arg(long)]
+    git_lfs_executable: Option<PathBuf>,
     /// Absolute operator-held credential profile file (for example a read-only
     /// vault mount); defaults to credential_profiles.json in the state root.
     #[arg(long, conflicts_with = "socket")]
@@ -96,6 +100,13 @@ fn run(args: Args) -> Result<i32, Box<dyn std::error::Error>> {
     let operation = args.command.join(".");
     if !args.git_executable.is_absolute() {
         return Err("--git-executable must be an absolute administrator-selected path".into());
+    }
+    if args
+        .git_lfs_executable
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        return Err("--git-lfs-executable must be an absolute administrator-selected path".into());
     }
     if operation == "recovery.clear-fence" {
         return clear_fence(args);
@@ -172,6 +183,7 @@ fn execute_request(
         direct_service(
             state.unwrap(),
             args.git_executable,
+            args.git_lfs_executable,
             args.credential_profiles,
         )?
         .execute(request)
@@ -180,10 +192,18 @@ fn execute_request(
 fn direct_service(
     state: StateRoot,
     executable: PathBuf,
+    lfs_executable: Option<PathBuf>,
     profiles: Option<PathBuf>,
 ) -> CliResult<RepositoryService> {
-    let service = RepositoryService::from_state_root_with_git(state, executable)?
-        .with_spawn_helper(PathBuf::from("/proc/self/exe"))?;
+    let mut service = RepositoryService::from_state_root_with_git(state, executable)?;
+    if let Some(path) = lfs_executable {
+        service.repositories.runner = service
+            .repositories
+            .runner
+            .clone()
+            .with_lfs_executable(path)?;
+    }
+    let service = service.with_spawn_helper(PathBuf::from("/proc/self/exe"))?;
     match profiles {
         Some(path) => Ok(service.with_credential_profiles(path)?),
         None => Ok(service),

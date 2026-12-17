@@ -1,0 +1,21 @@
+{
+  "protocol_version": 1,
+  "request_id": "lfs-broken-pointer-example",
+  "ok": false,
+  "error": {
+    "code": "lfs_pointer_invalid",
+    "message": "Malformed LFS pointer: missing version header",
+    "details": {
+      "path": {
+        "encoding": "utf8",
+        "value": "design/broken.bin"
+      },
+      "blob_oid": {
+        "algorithm": "sha1",
+        "hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "reason": "malformed_pointer"
+    },
+    "retry": "manual"
+  }
+}

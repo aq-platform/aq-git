@@ -22,6 +22,7 @@
       "diff.patch",
       "diff.patch.paths",
       "blob",
+      "lfs.inventory",
       "contains",
       "query.batch",
       "workspace.create",
@@ -46,12 +47,24 @@
     ],
     "git": {
       "checkpoint_author": true,
-      "direct_submodules": "committed_declarations_v1"
+      "direct_submodules": "committed_declarations_v1",
+      "feature_profiles": [
+        "no_attributes_v1",
+        "lfs_v1"
+      ],
+      "lfs": {
+        "pointer_discovery": true,
+        "smudge": false,
+        "fetch": false,
+        "push": false
+      }
     },
     "limits": {
       "diff_patch_bytes": 4194304,
       "diff_patch_max_paths": 2048,
-      "diff_patch_path_bytes": 65536
+      "diff_patch_path_bytes": 65536,
+      "lfs_inventory_bytes": 4194304,
+      "lfs_pointer_bytes": 1024
     },
     "performance_acceptance": "not_certified"
   }
