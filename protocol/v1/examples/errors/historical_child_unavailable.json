@@ -1,0 +1,13 @@
+{
+  "protocol_version": 1,
+  "request_id": "repo.retain_commit-example",
+  "ok": false,
+  "operation_id": "33333333-3333-4333-8333-333333333333",
+  "operation_state": "failed",
+  "error": {
+    "code": "object_unavailable",
+    "message": "requested child commit is not covered by authorized source",
+    "details": null,
+    "retry": "refresh_inputs"
+  }
+}

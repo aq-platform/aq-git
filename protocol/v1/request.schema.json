@@ -100,7 +100,8 @@
               "operation.reconcile",
               "operation.resolve",
               "retention.release",
-              "maintenance"
+              "maintenance",
+              "repo.retain_commit"
             ]
           }
         },
@@ -977,6 +978,28 @@
         "properties": {
           "params": {
             "$ref": "operations.schema.json#/$defs/recovery_clear_fence"
+          }
+        },
+        "required": [
+          "params"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "repo.retain_commit"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/repo_retain_commit"
           }
         },
         "required": [

@@ -537,3 +537,65 @@ fn submodules_capability_and_parent_only_wire_success_and_failure() {
     assert!(!response.to_string().contains("private-command"));
     assert_eq!(query(&parent)["ok"], true);
 }
+
+#[test]
+fn historical_child_bundle_restores_exact_a_over_trusted_socket() {
+    let temp = tempfile::tempdir().unwrap();
+    let child = temp.path().join("child-project");
+    std::fs::create_dir(&child).unwrap();
+    git(&child, &["init", "-b", "main"]);
+    std::fs::write(child.join("file"), "A\n").unwrap();
+    git(&child, &["add", "."]);
+    git(&child, &["commit", "-m", "A"]);
+    let a = git(&child, &["rev-parse", "HEAD"]);
+    std::fs::write(child.join("file"), "B\n").unwrap();
+    git(&child, &["commit", "-am", "B"]);
+    let b = git(&child, &["rev-parse", "HEAD"]);
+    assert_ne!(a, b);
+    let central = Runtime::start(
+        temp.path().join("central"),
+        temp.path().join("central.sock"),
+    );
+    let worker = Runtime::start(temp.path().join("worker"), temp.path().join("worker.sock"));
+    let repo = uuid::Uuid::new_v4().to_string();
+    central.call(&repo, "repo.register", json!({"identity":"child-project","mode":"central","remote_url":child,"allow_file_transport":true,"allowed_refs":["refs/heads/main"]}));
+    worker.call(
+        &repo,
+        "repo.register",
+        json!({"identity":"child-project","mode":"worker"}),
+    );
+    let capabilities = central.call(&repo, "capabilities", json!({}));
+    assert!(
+        capabilities["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("repo.retain_commit"))
+    );
+    assert_eq!(
+        capabilities["git"]["historical_child_retention"],
+        "authorized_commit_v1"
+    );
+    let retained = central.call(
+        &repo,
+        "repo.retain_commit",
+        json!({"repository_identity":"child-project","commit":oid(&a),"ref":"refs/heads/main"}),
+    );
+    assert_eq!(retained["commit"], oid(&a));
+    let artifact = central.call(
+        &repo,
+        "artifact.export",
+        json!({"base":oid(&a),"source":oid(&a),"retention_handle":retained["retention_handle"]}),
+    );
+    transfer(&central, &worker, &artifact);
+    std::fs::remove_dir_all(child).unwrap();
+    let restored = worker.call(
+        &repo,
+        "artifact.import",
+        json!({"artifact_handle":artifact["artifact_handle"]}),
+    );
+    assert_eq!(restored["source"], oid(&a));
+    let checkout = worker.call(&repo, "workspace.create", json!({"base":oid(&a)}));
+    let path = Path::new(checkout["path"].as_str().unwrap());
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), a);
+    assert_eq!(std::fs::read(path.join("file")).unwrap(), b"A\n");
+}

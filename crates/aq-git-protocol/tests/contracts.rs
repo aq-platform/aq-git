@@ -328,7 +328,7 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     }
     assert_eq!(
         operations.len(),
-        37,
+        38,
         "update fixture catalogue when operation list changes"
     );
     assert_error_examples(&root, &catalog);
@@ -438,4 +438,56 @@ fn submodules_schema_requires_exact_binding_and_complete_parent_metadata() {
     assert!(catalog.check(schema, &plain, "submodules.schema.json"));
     plain["binding_generation"] = Value::from(0);
     assert!(!catalog.check(schema, &plain, "submodules.schema.json"));
+}
+
+#[test]
+fn historical_child_requires_binding_mutation_and_exactly_one_authorized_source() {
+    let (root, catalog) = catalog();
+    let load = |name| -> Value {
+        serde_json::from_slice(&std::fs::read(root.join("examples").join(name)).unwrap()).unwrap()
+    };
+    let request = load("repo-retain_commit.request.json");
+    assert!(
+        decode_request(&serde_json::to_vec(&request).unwrap())
+            .unwrap()
+            .is_mutation()
+    );
+    for field in [
+        "repository_id",
+        "expected_binding_generation",
+        "operation_id",
+    ] {
+        let mut invalid = request.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(!catalog.check(
+            &catalog.0["request.schema.json"],
+            &invalid,
+            "request.schema.json"
+        ));
+    }
+    let params_schema = &catalog.0["operations.schema.json"]["$defs"]["repo_retain_commit"];
+    let mut params = request["params"].clone();
+    params.as_object_mut().unwrap().remove("ref");
+    assert!(!catalog.check(params_schema, &params, "operations.schema.json"));
+    params["retention_handle"] = request["operation_id"].clone();
+    assert!(catalog.check(params_schema, &params, "operations.schema.json"));
+    params["ref"] = serde_json::json!("refs/heads/main");
+    assert!(!catalog.check(params_schema, &params, "operations.schema.json"));
+    let response = load("repo-retain_commit.response.json");
+    let replay = load("repo-retain_commit.replay.json");
+    assert_eq!(response, replay);
+    let schema = &catalog.0["retained-commit.schema.json"];
+    assert!(catalog.check(schema, &response["result"], "retained-commit.schema.json"));
+    for field in [
+        "repository_id",
+        "repository_identity",
+        "binding_generation",
+        "commit",
+        "retention_handle",
+    ] {
+        let mut invalid = response["result"].clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(!catalog.check(schema, &invalid, "retained-commit.schema.json"));
+    }
 }
