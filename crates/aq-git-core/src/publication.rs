@@ -533,6 +533,7 @@ impl RepositoryService {
                 ));
             }
         }
+        self.protect_source_ref(repo, &commit, expected, params.update)?;
         Ok(PublicationRecord {
             version: 1,
             operation_id: op.into(),
@@ -548,6 +549,40 @@ impl RepositoryService {
             resolved_by: None,
             source_ref: Some(source),
         })
+    }
+}
+
+impl RepositoryService {
+    /// A task branch published directly keeps the pins and metadata of the
+    /// exact expected old revision (or local main for creation/replacement) in
+    /// its final tree and in every new commit, including merges with main.
+    fn protect_source_ref(
+        &self,
+        repo: &str,
+        commit: &str,
+        expected: &str,
+        update: UpdateMode,
+    ) -> Result<()> {
+        let main = self.pool_ref(repo, crate::git_http::MAIN_REF)?;
+        let mut references = vec![];
+        if update.is_fast_forward() && !absent(expected) {
+            references.push(expected.to_owned());
+        } else if let Some(main) = &main {
+            references.push(main.clone());
+        }
+        let mut exclude = references.clone();
+        if let Some(main) = main
+            && !exclude.contains(&main)
+        {
+            exclude.push(main);
+        }
+        let pool = self.repositories.pool_path(repo);
+        crate::gitlinks::protect(
+            &mut |args| self.git_at(&pool, args),
+            commit,
+            &references,
+            &exclude,
+        )
     }
 }
 

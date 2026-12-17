@@ -230,7 +230,7 @@ fn validate_initial_binding(b: &Binding) -> Result<()> {
 
 /// Inspect only the selected parent's objects. URLs are inert metadata: this
 /// never opens a child repository, follows includes or invokes submodule update.
-pub(super) fn direct_submodules(
+pub(crate) fn direct_submodules(
     git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
     commit: &str,
 ) -> Result<(Option<String>, Vec<Value>)> {

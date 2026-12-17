@@ -132,6 +132,25 @@ impl PublicationAttempt<'_> {
                 ));
             }
         }
+        // Revalidate pins and metadata against the exact expected old revision
+        // (or the candidate base for creation/replacement leases). A pin update
+        // must still prove its old pin and trusted delivery receipt.
+        let reference = if fast_forward && !absent(expected) {
+            expected
+        } else {
+            candidate.base.as_str()
+        };
+        if let Some(update) = &candidate.pin_update {
+            self.service
+                .authorize_pin_update(repo, &candidate.base, update)?;
+        }
+        let pool = self.service.repositories.pool_path(repo);
+        crate::gitlinks::check_final(
+            &mut |args| self.service.git_at(&pool, args),
+            reference,
+            &candidate.prefix,
+            candidate.pin_update.as_ref(),
+        )?;
         Ok(self.candidate_intent(params, candidate.prefix))
     }
 
@@ -178,9 +197,48 @@ impl PublicationAttempt<'_> {
             return self.service.finish_publication(publication,"already_present",json!({"outcome":"already_present","observed_target":operations::wire_oid(&observed),"observed_at":observed_at,"caused_by_this_operation":false})).map(Some);
         }
         if observed != publication.expected_old {
-            return self.service.finish_publication(publication,"rejected",json!({"outcome":"rejected","reason":"target_moved","observed_target":operations::wire_oid(&observed),"observed_at":observed_at})).map(Some);
+            let mut result = json!({"outcome":"rejected","reason":"target_moved","observed_target":operations::wire_oid(&observed),"observed_at":observed_at,"expected_old":operations::wire_oid(&publication.expected_old)});
+            if let Some(pin) = self.divergent_pin(publication, &observed)? {
+                result["divergent_pin"] = pin;
+            }
+            return self
+                .service
+                .finish_publication(publication, "rejected", result)
+                .map(Some);
         }
         Ok(None)
+    }
+    /// For a pin-update candidate, the observed target's pin at the protected
+    /// path next to the expected old and delivered pins. The candidate stays.
+    fn divergent_pin(
+        &self,
+        publication: &PublicationRecord,
+        observed: &str,
+    ) -> Result<Option<Value>> {
+        let Some(candidate) = publication.retained_candidate() else {
+            return Ok(None);
+        };
+        let repo = &publication.repository_id;
+        let Some(update) = self.service.candidate_record(repo, candidate)?.pin_update else {
+            return Ok(None);
+        };
+        let pool = self.service.repositories.pool_path(repo);
+        let actual = if absent(observed) {
+            None
+        } else {
+            crate::gitlinks::entry_at(
+                &mut |args| self.service.git_at(&pool, args),
+                observed,
+                &update.path,
+            )
+            .ok()
+            .flatten()
+            .filter(|(mode, _)| mode == "160000")
+            .map(|(_, oid)| operations::wire_oid(&oid))
+        };
+        Ok(Some(
+            json!({"path":update.path,"expected_old":update.old_oid,"observed":actual,"delivered":update.delivered_oid}),
+        ))
     }
     fn reject_preflight(&self, publication: &mut PublicationRecord, reason: &str) -> Result<Value> {
         self.service.finish_publication(

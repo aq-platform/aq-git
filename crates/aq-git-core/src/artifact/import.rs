@@ -293,7 +293,14 @@ impl Incoming<'_> {
             ));
         }
         self.service
-            .validate_tree_features(repo, &manifest.source.hex)?;
+            .validate_parent_tree_features(repo, &manifest.source.hex)?;
+        let base = vec![manifest.base.hex.clone()];
+        crate::gitlinks::protect(
+            &mut |args| self.service.git_at(&pool, args),
+            &manifest.source.hex,
+            &base,
+            &base,
+        )?;
         Ok(())
     }
     fn write_receipt(

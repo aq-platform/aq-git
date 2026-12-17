@@ -1,0 +1,21 @@
+{
+  "protocol_version": 1,
+  "request_id": "error-example",
+  "ok": false,
+  "error": {
+    "code": "pin_conflict",
+    "message": "the parent no longer records the expected old submodule pin",
+    "details": {
+      "path": "deps/shared",
+      "expected_old": {
+        "algorithm": "sha1",
+        "hex": "cccccccccccccccccccccccccccccccccccccccc"
+      },
+      "actual": {
+        "algorithm": "sha1",
+        "hex": "9999999999999999999999999999999999999999"
+      }
+    },
+    "retry": "refresh_inputs"
+  }
+}

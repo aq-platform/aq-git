@@ -454,6 +454,112 @@ fn push_to_the_task_branch_lands_and_a_returned_task_can_rebuild_it() {
     assert_eq!(f.ref_show("refs/heads/aq/task-1"), oid(&rebuilt));
 }
 
+/// Commits on `dir`'s current branch with `deps/shared` pinned to `pin`.
+fn pin_commit(dir: &Path, pin: &str, message: &str) -> String {
+    git(
+        dir,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pin},deps/shared"),
+        ],
+    );
+    git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn pushes_keep_committed_submodule_pins_and_forged_or_reverted_pins_are_refused() {
+    let mut f = Fixture::new();
+    let (a, b, c) = ("a1".repeat(20), "b2".repeat(20), "c3".repeat(20));
+    // Parent main pins deps/shared to child A in committed .gitmodules.
+    std::fs::write(
+        f.source.join(".gitmodules"),
+        "[submodule \"shared\"]\n\tpath = deps/shared\n\turl = ../child.git\n",
+    )
+    .unwrap();
+    git(&f.source, &["add", ".gitmodules"]);
+    let parent = pin_commit(&f.source, &a, "P pins A");
+    git(
+        &f.source,
+        &["push", "-q", f.remote.to_str().unwrap(), "main"],
+    );
+    f.sync();
+    f.base = parent.clone();
+    let grant = f.grant();
+    let task = "HEAD:refs/heads/aq/task-1";
+    let work = f.clone_main("work", &grant);
+    // Ordinary edits keep the exact link entries and metadata.
+    let ordinary = f.commit(&work, "result.txt", "work\n");
+    f.ok(&work, &grant, &["push", "-q", "origin", task]);
+    assert_eq!(
+        f.pool_ref("refs/heads/aq/task-1").as_deref(),
+        Some(ordinary.as_str())
+    );
+    let before = f.branches();
+    // A forged pin, an intermediate tamper that is reverted, and changed metadata.
+    let forged = pin_commit(&work, &b, "forged pin");
+    let message = f.rejected(&work, &grant, &["push", "origin", task]);
+    assert!(message.contains("submodule pins"), "{message}");
+    assert!(
+        message.contains(&forged) && message.contains("pin_moved"),
+        "{message}"
+    );
+    pin_commit(&work, &a, "revert pin");
+    assert_eq!(git(&work, &["rev-parse", "HEAD:deps/shared"]), a);
+    let message = f.rejected(&work, &grant, &["push", "-f", "origin", task]);
+    assert!(
+        message.contains(&forged),
+        "intermediate tamper reported: {message}"
+    );
+    git(&work, &["reset", "-q", "--hard", &ordinary]);
+    std::fs::write(
+        work.join(".gitmodules"),
+        "[submodule \"shared\"]\n\tpath = deps/shared\n\turl = ../moved.git\n",
+    )
+    .unwrap();
+    git(&work, &["commit", "-q", "-am", "metadata"]);
+    let message = f.rejected(&work, &grant, &["push", "origin", task]);
+    assert!(message.contains("metadata_changed"), "{message}");
+    // The same protection covers the granted try ref.
+    let attempt = new_id();
+    let try_grant = Grant {
+        try_ref: Some(format!("refs/heads/aq-try/{attempt}")),
+        ..f.grant()
+    };
+    let message = f.rejected(
+        &work,
+        &try_grant,
+        &[
+            "push",
+            "origin",
+            &format!("HEAD:refs/heads/aq-try/{attempt}"),
+        ],
+    );
+    assert!(message.contains("metadata_changed"), "{message}");
+    assert_eq!(f.branches(), before);
+
+    // Main moves to an authorized pin C; merging main into the task passes.
+    git(&f.source, &["checkout", "-q", "main"]);
+    let delivered = pin_commit(&f.source, &c, "deliver C");
+    git(
+        &f.source,
+        &["push", "-q", f.remote.to_str().unwrap(), "main"],
+    );
+    f.sync();
+    git(&work, &["reset", "-q", "--hard", &ordinary]);
+    f.ok(&work, &grant, &["fetch", "-q", "origin", "main"]);
+    git(&work, &["merge", "-q", "--no-edit", &delivered]);
+    assert_eq!(git(&work, &["rev-parse", "HEAD:deps/shared"]), c);
+    f.ok(&work, &grant, &["push", "-q", "origin", task]);
+    let merged = git(&work, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        f.pool_ref("refs/heads/aq/task-1").as_deref(),
+        Some(merged.as_str())
+    );
+}
+
 #[test]
 fn push_outside_the_granted_task_branch_or_a_delete_is_refused() {
     let f = Fixture::new();

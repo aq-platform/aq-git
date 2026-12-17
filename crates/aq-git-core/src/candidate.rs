@@ -1,6 +1,7 @@
 //! Frozen, retained ordered merge candidates. No worktree or moving ref is input.
 use crate::{
     Error, Result,
+    gitlinks::PinUpdate,
     operations::{self, CommitMetadata},
     service::RepositoryService,
     state::RetentionRef,
@@ -25,6 +26,9 @@ struct Create {
     merge_profile: String,
     #[serde(default)]
     supersedes: Option<String>,
+    /// One server-authorized direct gitlink transition applied after the sources.
+    #[serde(default)]
+    pin_update: Option<PinUpdate>,
 }
 fn profile() -> String {
     "git-ort-v1".into()
@@ -56,6 +60,12 @@ pub struct CandidateRecord {
     pub conflict_path_count: usize,
     pub conflict_step: Option<usize>,
     pub git_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_update: Option<PinUpdate>,
+    /// `authorized` once the old pin and delivered child commit are proven;
+    /// `applied` once the trusted gitlink commit is the retained prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_phase: Option<String>,
 }
 impl RepositoryService {
     pub(crate) fn candidate_record(&self, repo: &str, candidate: &str) -> Result<CandidateRecord> {
@@ -174,7 +184,7 @@ impl RepositoryService {
     }
     fn candidate_result(&self, c: &CandidateRecord) -> Result<Value> {
         Ok(
-            json!({"candidate_id":c.candidate_id,"state":c.state,"base":operations::wire_oid(&c.base),"sources":c.sources,"merge_profile":c.merge_profile,"git_version":c.git_version,"commit":c.commit,"supersedes":c.supersedes,"candidate":if c.state=="ready"{Some(operations::wire_oid(&c.prefix))}else{None},"clean_prefix":operations::wire_oid(&c.prefix),"conflict_step":c.conflict_step,"conflicting_paths":c.conflicting_paths,"conflict_paths_truncated":c.conflict_paths_truncated,"conflict_path_count":c.conflict_path_count,"retention_handle":c.candidate_id}),
+            json!({"candidate_id":c.candidate_id,"state":c.state,"base":operations::wire_oid(&c.base),"sources":c.sources,"merge_profile":c.merge_profile,"git_version":c.git_version,"commit":c.commit,"supersedes":c.supersedes,"candidate":if c.state=="ready"{Some(operations::wire_oid(&c.prefix))}else{None},"clean_prefix":operations::wire_oid(&c.prefix),"conflict_step":c.conflict_step,"conflicting_paths":c.conflicting_paths,"conflict_paths_truncated":c.conflict_paths_truncated,"conflict_path_count":c.conflict_path_count,"retention_handle":c.candidate_id,"pin_update":c.pin_update}),
         )
     }
     pub(crate) fn candidate_handle(&self, r: &Request) -> Result<Value> {
@@ -278,8 +288,9 @@ impl CandidateBuild<'_> {
         let repo = self.repo;
         let cid = self.cid;
         let base = p.base.hex.as_str();
+        let pool = self.service.repositories.pool_path(repo);
         self.service.commit_exists(repo, base)?;
-        self.service.validate_tree_features(repo, base)?;
+        self.service.validate_parent_tree_features(repo, base)?;
         let mut refs = vec![RetentionRef {
             name: format!("refs/aq-git/candidates/{cid}/base"),
             oid: base.into(),
@@ -297,7 +308,14 @@ impl CandidateBuild<'_> {
                 ));
             }
             self.service.commit_exists(repo, oid)?;
-            self.service.validate_tree_features(repo, oid)?;
+            self.service.validate_parent_tree_features(repo, oid)?;
+            // Every new source commit keeps a parent's pins and metadata.
+            crate::gitlinks::protect(
+                &mut |args| self.service.git_at(&pool, args),
+                oid,
+                &[],
+                &[base.to_owned()],
+            )?;
             refs.push(RetentionRef {
                 name: format!("refs/aq-git/candidates/{cid}/inputs/{index}"),
                 oid: oid.into(),
@@ -317,6 +335,9 @@ impl CandidateBuild<'_> {
         }
         let base = p.base.hex.as_str();
         let refs = self.input_refs(binding, &p)?;
+        if let Some(update) = &p.pin_update {
+            self.service.authorize_pin_update(repo, base, update)?;
+        }
         let version = String::from_utf8_lossy(&self.service.git_at(
             &self.service.repositories.pool_path(repo),
             vec!["--version".into()],
@@ -342,6 +363,8 @@ impl CandidateBuild<'_> {
             conflict_path_count: 0,
             conflict_step: None,
             git_version: version,
+            pin_update: p.pin_update,
+            pin_phase: None,
         };
         self.service.save_candidate(&c)?;
         Ok(c)
@@ -430,10 +453,65 @@ impl CandidateBuild<'_> {
             }
         }
         if candidate.state == "building" {
+            self.protect_links(&path, candidate)?;
             candidate.state = "ready".into();
             self.service.save_candidate(candidate)?;
         }
         Ok(())
+    }
+    /// The merged sources keep the base's pins and metadata. An authorized
+    /// update then replaces exactly one gitlink in a trusted final commit.
+    fn protect_links(&self, path: &std::path::Path, candidate: &mut CandidateRecord) -> Result<()> {
+        let service = self.service;
+        let mut git = |args| service.git_at(path, args);
+        let Some(update) = candidate.pin_update.clone() else {
+            return crate::gitlinks::check_final(
+                &mut git,
+                &candidate.base,
+                &candidate.prefix,
+                None,
+            );
+        };
+        if candidate.pin_phase.as_deref() != Some("applied") {
+            crate::gitlinks::check_final(&mut git, &candidate.base, &candidate.prefix, None)?;
+            // Recheck authority and the actual old pin on every (re)attempt.
+            service.authorize_pin_update(self.repo, &candidate.base, &update)?;
+            if candidate.pin_phase.is_none() {
+                candidate.pin_phase = Some("authorized".into());
+                service.save_candidate(candidate)?;
+            }
+            let tree = crate::gitlinks::replace_gitlink(
+                &mut git,
+                &mut |input| service.mktree_at(path, input),
+                &candidate.prefix,
+                &update.path,
+                &update.old_oid.hex,
+                &update.delivered_oid.hex,
+            )?;
+            let commit = service.create_commit(
+                path,
+                crate::workspace::CommitTree {
+                    tree: &tree,
+                    parents: std::slice::from_ref(&candidate.prefix),
+                    metadata: &candidate.commit,
+                    author: None,
+                    operation: self.cid,
+                },
+            )?;
+            let reference = RetentionRef {
+                name: format!("refs/aq-git/candidates/{}/pin", self.cid),
+                oid: commit.clone(),
+            };
+            service.candidate_ref(self.repo, &reference)?;
+            if !candidate.refs.contains(&reference) {
+                candidate.refs.push(reference);
+            }
+            candidate.prefix = commit;
+            candidate.pin_phase = Some("applied".into());
+            service.save_candidate(candidate)?;
+            service.retain_candidate_prefix(candidate)?;
+        }
+        crate::gitlinks::check_final(&mut git, &candidate.base, &candidate.prefix, Some(&update))
     }
     fn advance(&self, path: &std::path::Path, candidate: &mut CandidateRecord) -> Result<()> {
         let cid = self.cid;

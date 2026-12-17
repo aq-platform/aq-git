@@ -1,6 +1,6 @@
 use super::{
     GitHttpLimits, Grant, MAIN_REF, TASK_PREFIX, TRY_PREFIX,
-    hook::{GRANT_ENV, HOOK_MARKER},
+    hook::{GIT_ENV, GRANT_ENV, HOOK_MARKER},
     http::{self, ChunkedWriter, Head, HttpError},
 };
 use crate::{Error, Result, git::DeadlineScope, service::RepositoryService};
@@ -573,6 +573,7 @@ impl Shared {
             GRANT_ENV,
             serde_json::to_string(grant).map_err(Error::from)?,
         );
+        command.env(GIT_ENV, &svc.repositories.runner.git);
         let run = self.run_buffered(command, &mut body, self.max_output());
         drop(body);
         let run = run?;

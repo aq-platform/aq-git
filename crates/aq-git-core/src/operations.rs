@@ -137,6 +137,26 @@ impl RepositoryService {
     pub(crate) fn validate_tree_at(&self, path: &Path, commit: &str) -> Result<()> {
         validate_tree_with(&mut |args| self.git_at(path, args), commit)
     }
+    /// Parent repository profile: direct gitlinks are metadata when every pin
+    /// matches one committed declaration. Nested child checks stay strict.
+    pub(crate) fn validate_parent_tree_features(&self, repo: &str, commit: &str) -> Result<()> {
+        self.validate_parent_tree_at(&self.repositories.pool_path(repo), commit)
+    }
+    pub(crate) fn validate_parent_tree_at(&self, path: &Path, commit: &str) -> Result<()> {
+        validate_parent_tree_with(&mut |args| self.git_at(path, args), commit)
+    }
+}
+
+/// [`validate_tree_with`] for a parent repository: gitlinks are accepted when
+/// the committed `.gitmodules` declares each of them exactly once.
+pub(crate) fn validate_parent_tree_with(
+    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
+    commit: &str,
+) -> Result<()> {
+    if validate_tree_inner(git, commit, true)? {
+        crate::repository::direct_submodules(git, commit)?;
+    }
+    Ok(())
 }
 
 /// Feature-profile check of one commit's tree (submodules, attributes metadata).
@@ -146,14 +166,28 @@ pub(crate) fn validate_tree_with(
     git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
     commit: &str,
 ) -> Result<()> {
+    validate_tree_inner(git, commit, false).map(|_| ())
+}
+
+/// Returns whether the tree has gitlinks (only possible with `allow_gitlinks`).
+fn validate_tree_inner(
+    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
+    commit: &str,
+    allow_gitlinks: bool,
+) -> Result<bool> {
     let entries = git(vec!["ls-tree".into(), "-rz".into(), commit.into()])?;
     let mut attribute_files = 0;
+    let mut gitlinks = false;
     for entry in entries.split(|x| *x == 0).filter(|x| !x.is_empty()) {
         if entry.starts_with(b"160000 ") {
-            return Err(Error::new(
-                "unsupported_feature",
-                "submodules are not supported",
-            ));
+            if !allow_gitlinks {
+                return Err(Error::new(
+                    "unsupported_feature",
+                    "submodules are not supported",
+                ));
+            }
+            gitlinks = true;
+            continue;
         }
         let Some(tab) = entry.iter().position(|x| *x == b'\t') else {
             return Err(Error::new("git_failed", "malformed tree output"));
@@ -164,7 +198,7 @@ pub(crate) fn validate_tree_with(
             validate_attribute_file(git, &entry[..tab], attribute_files)?;
         }
     }
-    Ok(())
+    Ok(gitlinks)
 }
 
 fn validate_attribute_file(

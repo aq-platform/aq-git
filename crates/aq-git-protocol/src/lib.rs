@@ -64,7 +64,8 @@ impl ProtocolError {
             | "observation_stale"
             | "workspace_changed"
             | "prerequisite_missing"
-            | "generation_conflict" => RetryAdvice::RefreshInputs,
+            | "generation_conflict"
+            | "pin_conflict" => RetryAdvice::RefreshInputs,
             "remote_auth_failed" if details["remote_effect_unknown"] == true => {
                 RetryAdvice::ReconcileFirst
             }

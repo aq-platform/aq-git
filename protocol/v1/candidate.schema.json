@@ -6,6 +6,7 @@
   "base":{"$ref":"request.schema.json#/$defs/object_id"},
   "sources":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["oid","retention_handle"],"properties":{"oid":{"$ref":"request.schema.json#/$defs/object_id"},"retention_handle":{"type":"string","format":"uuid"}}}},
   "commit":{"type":"object","additionalProperties":false,"required":["name","email","message"],"properties":{"name":{"type":"string","minLength":1},"email":{"type":"string","minLength":1},"message":{"type":"string","maxLength":65536}}},
-  "merge_profile":{"const":"git-ort-v1"},"supersedes":{"type":["string","null"],"format":"uuid"}
+  "merge_profile":{"const":"git-ort-v1"},"supersedes":{"type":["string","null"],"format":"uuid"},
+  "pin_update":{"description":"Server-authorized transition of one direct gitlink from old_oid to delivered_oid, proven by a trusted repo.retain_commit receipt of the child repository.","type":"object","additionalProperties":false,"required":["parent_repository_id","parent_commit","modules_blob_oid","path","old_oid","child_repository_id","child_binding_generation","delivered_oid","delivery_receipt_id"],"properties":{"parent_repository_id":{"type":"string","format":"uuid"},"parent_commit":{"$ref":"request.schema.json#/$defs/object_id"},"modules_blob_oid":{"$ref":"request.schema.json#/$defs/object_id"},"path":{"type":"string","minLength":1,"maxLength":4096},"old_oid":{"$ref":"request.schema.json#/$defs/object_id"},"child_repository_id":{"type":"string","format":"uuid"},"child_binding_generation":{"type":"integer","minimum":1},"delivered_oid":{"$ref":"request.schema.json#/$defs/object_id"},"delivery_receipt_id":{"type":"string","format":"uuid"}}}
  }
 }

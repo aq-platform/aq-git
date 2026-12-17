@@ -55,7 +55,9 @@ add('workspace.retire',obj(checks,checks))
 add('workspace.snapshot',obj(checks,checks))
 add('artifact.export',obj({'source':ref('oid'),'base':ref('oid'),'retention_handle':ref('uuid'),'confirmed_prerequisites':arr(ref('oid')),'reference_only':BOOL,'caller_correlation':{}},['source','base','retention_handle']))
 add('artifact.import',obj({'artifact_handle':ref('uuid')},['artifact_handle']))
-add('candidate.create',obj({'base':ref('oid'),'sources':arr(obj({'oid':ref('oid'),'retention_handle':ref('uuid')},['oid','retention_handle']),maxItems=64),'commit':ref('commit'),'merge_profile':{'const':'git-ort-v1'},'supersedes':{'anyOf':[ref('uuid'),{'type':'null'}]}},['base','sources','commit']))
+pin_fields=['parent_repository_id','parent_commit','modules_blob_oid','path','old_oid','child_repository_id','child_binding_generation','delivered_oid','delivery_receipt_id']
+defs['pin_update']=obj({'parent_repository_id':ref('uuid'),'parent_commit':ref('oid'),'modules_blob_oid':ref('oid'),'path':{'type':'string','minLength':1,'maxLength':4096},'old_oid':ref('oid'),'child_repository_id':ref('uuid'),'child_binding_generation':uint(1),'delivered_oid':ref('oid'),'delivery_receipt_id':ref('uuid')},pin_fields)
+add('candidate.create',obj({'base':ref('oid'),'sources':arr(obj({'oid':ref('oid'),'retention_handle':ref('uuid')},['oid','retention_handle']),maxItems=64),'commit':ref('commit'),'merge_profile':{'const':'git-ort-v1'},'supersedes':{'anyOf':[ref('uuid'),{'type':'null'}]},'pin_update':ref('pin_update')},['base','sources','commit']))
 add('candidate.show',obj({'candidate_id':ref('uuid')},['candidate_id']))
 add('publish',obj({'candidate_id':ref('uuid'),'target':{'type':'string','pattern':'^refs/heads/'},'expected_old':dict(ref('oid'),description='Exact old commit; forty zeroes requires the target branch to be absent.'),'update':{'enum':['fast_forward','replace'],'description':'replace is limited to allowed_target_prefixes branches and swaps the branch under the exact expected_old lease.'}},['candidate_id','target','expected_old']))
 add('ref.delete',obj({'ref':{'type':'string','pattern':'^refs/heads/','description':'Branch under an allowed_target_prefixes namespace; exact allowed_targets and allowed_refs are never deletable.'},'expected_old':{'anyOf':[ref('oid'),{'type':'null'}],'description':'Exact old commit lease; null deletes whatever head is observed.'},'remote':dict(BOOL,description='Also delete the branch on the authoritative remote under the expected_old lease.')},['ref','expected_old','remote']))
@@ -199,3 +201,21 @@ error_path=error_dir/'invalid_submodules.json'
 error=json.loads(error_path.read_text())
 error['error']['details']={'path':'deps/shared','reason':'gitlink has no declaration'}
 error_path.write_text(json.dumps(error,indent=2)+'\n')
+
+# Protected gitlinks: an authorized pin update, its refusals, a stale
+# publication comparison and the reconciliation of an uncertain publication.
+child='44444444-4444-4444-8444-444444444444';receipt='55555555-5555-4555-8555-555555555555'
+def hexoid(c):return {'algorithm':'sha1','hex':c*40}
+def write_example(name,value):(ROOT/'examples'/name).write_text(json.dumps(value,indent=2)+'\n')
+pin={'parent_repository_id':uid,'parent_commit':hexoid('a'),'modules_blob_oid':hexoid('b'),'path':'deps/shared','old_oid':hexoid('c'),'child_repository_id':child,'child_binding_generation':1,'delivered_oid':hexoid('d'),'delivery_receipt_id':receipt}
+write_example('candidate-create-pin-update.request.json',dict(protocol_version=1,request_id='candidate-create-pin-update-example',operation='candidate.create',repository_id=uid,operation_id=operation,expected_binding_generation=1,params=dict(base=hexoid('a'),sources=[],commit=commit,pin_update=pin)))
+pinned=dict(candidate_id=operation,state='ready',base=hexoid('a'),sources=[],merge_profile='git-ort-v1',git_version='git version 2.43.0',commit=commit,supersedes=None,candidate=hexoid('e'),clean_prefix=hexoid('e'),conflict_step=None,conflicting_paths=[],conflict_paths_truncated=False,conflict_path_count=0,retention_handle=operation,pin_update=pin)
+write_example('candidate-create-pin-update.response.json',dict(protocol_version=1,request_id='candidate-create-pin-update-example',ok=True,operation_id=operation,operation_state='complete',result=pinned))
+write_example('publish-pin-update-target-moved.response.json',dict(protocol_version=1,request_id='publish-pin-update-example',ok=True,operation_id=handle,operation_state='complete',result=dict(outcome='rejected',reason='target_moved',observed_target=hexoid('f'),observed_at=at,expected_old=hexoid('a'),divergent_pin=dict(path='deps/shared',expected_old=hexoid('c'),observed=hexoid('9'),delivered=hexoid('d')))))
+write_example('operation-reconcile-pin-update.response.json',dict(protocol_version=1,request_id='operation-reconcile-pin-update-example',ok=True,operation_id=handle,operation_state='complete',result=dict(target_operation_id=operation,resolution=dict(outcome='already_present',observed_target=hexoid('e'),observed_at=at,caused_by_this_operation=False))))
+for code,message,details,retry in [
+    ('gitlink_protected','ordinary work cannot change submodule pins or .gitmodules metadata',{'commit':hexoid('e'),'path':'deps/shared','reason':'pin_moved','expected':hexoid('c'),'actual':hexoid('9')},'manual'),
+    ('pin_conflict','the parent no longer records the expected old submodule pin',{'path':'deps/shared','expected_old':hexoid('c'),'actual':hexoid('9')},'refresh_inputs'),
+    ('pin_update_denied','submodule pin update is not authorized by a trusted delivery receipt',{'reason':'receipt_untrusted'},'manual'),
+]:
+    write_example(f'errors/{code}.json',dict(protocol_version=1,request_id='error-example',ok=False,error=dict(code=code,message=message,details=details,retry=retry)))

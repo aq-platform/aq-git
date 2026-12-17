@@ -129,7 +129,7 @@ impl Incoming<'_> {
             ));
         }
         self.service
-            .validate_tree_at(quarantine, &manifest.source.hex)?;
+            .validate_parent_tree_at(quarantine, &manifest.source.hex)?;
         if directory_bytes(quarantine, limits.max_expanded_bytes)? > limits.max_expanded_bytes {
             return Err(Error::new(
                 "storage_limit",

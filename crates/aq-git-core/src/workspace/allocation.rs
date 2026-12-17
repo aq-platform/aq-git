@@ -11,7 +11,7 @@ impl RepositoryService {
         let base = operations::oid(&p.base)?;
         let wid = operations::opid(r)?;
         self.commit_exists(repo, base)?;
-        self.validate_tree_features(repo, base)?;
+        self.validate_parent_tree_features(repo, base)?;
         let mut w = self.allocate_record(binding, wid, base)?;
         if w.lifecycle == "active" {
             self.workspace_integrity(&w)?;

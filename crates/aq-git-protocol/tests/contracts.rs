@@ -491,3 +491,77 @@ fn historical_child_requires_binding_mutation_and_exactly_one_authorized_source(
         assert!(!catalog.check(schema, &invalid, "retained-commit.schema.json"));
     }
 }
+
+#[test]
+fn pin_update_scope_requires_every_peer_field_and_examples_match_contracts() {
+    let (root, catalog) = catalog();
+    let load = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(root.join("examples").join(name)).unwrap()).unwrap()
+    };
+    let request = load("candidate-create-pin-update.request.json");
+    let request_schema = &catalog.0["request.schema.json"];
+    assert!(catalog.check(request_schema, &request, "request.schema.json"));
+    assert!(
+        decode_request(&serde_json::to_vec(&request).unwrap())
+            .unwrap()
+            .is_mutation()
+    );
+    let params_schema = &catalog.0["operations.schema.json"]["$defs"]["candidate_create"];
+    let fields = [
+        "parent_repository_id",
+        "parent_commit",
+        "modules_blob_oid",
+        "path",
+        "old_oid",
+        "child_repository_id",
+        "child_binding_generation",
+        "delivered_oid",
+        "delivery_receipt_id",
+    ];
+    for schema in [params_schema, &catalog.0["candidate.schema.json"]] {
+        let file = if schema == params_schema {
+            "operations.schema.json"
+        } else {
+            "candidate.schema.json"
+        };
+        assert!(catalog.check(schema, &request["params"], file));
+        for field in fields {
+            let mut invalid = request["params"].clone();
+            invalid["pin_update"].as_object_mut().unwrap().remove(field);
+            assert!(!catalog.check(schema, &invalid, file), "{file} {field}");
+        }
+        let mut invalid = request["params"].clone();
+        invalid["pin_update"]["worker_assertion"] = Value::Bool(true);
+        assert!(!catalog.check(schema, &invalid, file), "{file}");
+    }
+    let response_schema = &catalog.0["response.schema.json"];
+    for name in [
+        "candidate-create-pin-update.response.json",
+        "publish-pin-update-target-moved.response.json",
+        "operation-reconcile-pin-update.response.json",
+    ] {
+        assert!(catalog.check(response_schema, &load(name), name));
+    }
+    let created = load("candidate-create-pin-update.response.json");
+    assert_eq!(
+        created["result"]["pin_update"],
+        request["params"]["pin_update"]
+    );
+    let moved = load("publish-pin-update-target-moved.response.json")["result"].clone();
+    assert_eq!(moved["reason"], "target_moved");
+    assert_ne!(
+        moved["divergent_pin"]["expected_old"],
+        moved["divergent_pin"]["observed"]
+    );
+    for (code, retry) in [
+        ("gitlink_protected", "manual"),
+        ("pin_conflict", "refresh_inputs"),
+        ("pin_update_denied", "manual"),
+    ] {
+        let error = load(&format!("errors/{code}.json"))["error"].clone();
+        let typed = aq_git_protocol::ProtocolError::new(code, "x", Value::Null);
+        assert_eq!(serde_json::to_value(typed.retry).unwrap(), retry, "{code}");
+        assert_eq!(error["retry"], retry, "{code}");
+        assert!(error["details"].as_object().is_some_and(|d| !d.is_empty()));
+    }
+}

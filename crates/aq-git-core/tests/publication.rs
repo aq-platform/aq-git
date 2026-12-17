@@ -451,6 +451,8 @@ fn assert_indeterminate(f: &Fixture, command: Request) {
 }
 #[path = "publication/branches.rs"]
 mod branches;
+#[path = "publication/gitlinks.rs"]
+mod gitlinks;
 #[path = "publication/recovery.rs"]
 mod recovery;
 #[path = "publication/rejection.rs"]
