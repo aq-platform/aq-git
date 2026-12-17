@@ -1016,28 +1016,6 @@
           "params"
         ]
       }
-    },
-    {
-      "if": {
-        "properties": {
-          "operation": {
-            "const": "repo.retain_commit"
-          }
-        },
-        "required": [
-          "operation"
-        ]
-      },
-      "then": {
-        "properties": {
-          "params": {
-            "$ref": "operations.schema.json#/$defs/repo_retain_commit"
-          }
-        },
-        "required": [
-          "params"
-        ]
-      }
     }
   ]
 }

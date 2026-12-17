@@ -531,8 +531,6 @@ fn whitespace_metadata_survives_export_import_and_worker_checkout() {
         attributes.as_bytes()
     );
 }
-<<<<<<< HEAD
-
 #[test]
 fn lfs_pointers_survive_export_import_and_worker_inventory() {
     let attributes = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
@@ -610,7 +608,6 @@ fn lfs_pointers_survive_export_import_and_worker_inventory() {
         json!({"entries": 1, "unique_objects": 1, "unique_bytes": 4096})
     );
 }
-=======
+
 #[path = "artifact/historical.rs"]
 mod historical;
->>>>>>> refs/remotes/central/main

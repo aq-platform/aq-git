@@ -16,11 +16,8 @@ impl RepositoryManager {
             "tree" => self.query_tree(b, p),
             "diff" => self.query_diff(b, p),
             "blob" => self.query_blob(b, p),
-<<<<<<< HEAD
             aq_git_protocol::LFS_INVENTORY => self.query_lfs_inventory(b, p),
-=======
             "submodules" => self.query_submodules(b, p),
->>>>>>> refs/remotes/central/main
             _ => Err(Error::new("unsupported_feature", "Unknown query")),
         }
     }

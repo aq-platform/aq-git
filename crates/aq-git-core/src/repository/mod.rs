@@ -312,12 +312,10 @@ impl RepositoryManager {
         Ok(binding)
     }
     pub fn checked_binding(&self, r: &Request) -> Result<Binding> {
-<<<<<<< HEAD
-        if matches!(r.operation.as_str(), DIFF_PATCH_PATHS | LFS_INVENTORY)
-=======
-        if matches!(r.operation.as_str(), DIFF_PATCH_PATHS | "submodules")
->>>>>>> refs/remotes/central/main
-            && r.expected_binding_generation.unwrap_or(0) == 0
+        if matches!(
+            r.operation.as_str(),
+            DIFF_PATCH_PATHS | "submodules" | LFS_INVENTORY
+        ) && r.expected_binding_generation.unwrap_or(0) == 0
         {
             return Err(Error::new(
                 "invalid_request",
@@ -370,13 +368,10 @@ impl RepositoryManager {
             "repo.binding" | "repo.inspect" | "repo.show" => Ok(serde_json::to_value(b)?),
             "repo.sync" => self.sync_shared(r, &b),
             "repo.observation" => self.observation(r, &b),
-<<<<<<< HEAD
             "inspect" | "tree" | "diff" | "diff.patch" | DIFF_PATCH_PATHS | "blob"
-            | LFS_INVENTORY | "contains" | "batch" | "query.batch" => self.query(r, &b),
-=======
-            "inspect" | "tree" | "diff" | "diff.patch" | DIFF_PATCH_PATHS | "blob" | "contains"
-            | "submodules" | "batch" | "query.batch" => self.query(r, &b),
->>>>>>> refs/remotes/central/main
+            | LFS_INVENTORY | "contains" | "submodules" | "batch" | "query.batch" => {
+                self.query(r, &b)
+            }
             _ => Err(Error::new(
                 "unsupported_feature",
                 "Repository operation is not enabled",
@@ -406,11 +401,8 @@ pub const OPERATIONS: &[&str] = &[
     "diff.patch",
     DIFF_PATCH_PATHS,
     "blob",
-<<<<<<< HEAD
     LFS_INVENTORY,
-=======
     "submodules",
->>>>>>> refs/remotes/central/main
     "contains",
     "query.batch",
 ];

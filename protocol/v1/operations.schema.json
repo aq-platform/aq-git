@@ -1174,53 +1174,6 @@
         "evidence",
         "old_environment_stopped"
       ]
-    },
-    "repo_retain_commit": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "repository_identity",
-        "commit"
-      ],
-      "properties": {
-        "repository_identity": {
-          "type": "string",
-          "minLength": 1
-        },
-        "commit": {
-          "$ref": "request.schema.json#/$defs/object_id"
-        },
-        "ref": {
-          "type": "string",
-          "pattern": "^refs/heads/"
-        },
-        "retention_handle": {
-          "type": "string",
-          "format": "uuid"
-        }
-      },
-      "oneOf": [
-        {
-          "required": [
-            "ref"
-          ],
-          "not": {
-            "required": [
-              "retention_handle"
-            ]
-          }
-        },
-        {
-          "required": [
-            "retention_handle"
-          ],
-          "not": {
-            "required": [
-              "ref"
-            ]
-          }
-        }
-      ]
     }
   }
 }

@@ -316,12 +316,10 @@ impl Request {
                 "Registration requires expected_binding_generation zero",
             ));
         }
-<<<<<<< HEAD
-        if matches!(self.operation.as_str(), DIFF_PATCH_PATHS | LFS_INVENTORY)
-=======
-        if matches!(self.operation.as_str(), DIFF_PATCH_PATHS | "submodules")
->>>>>>> refs/remotes/central/main
-            && (self.repository_id.is_none() || self.expected_binding_generation.unwrap_or(0) == 0)
+        if matches!(
+            self.operation.as_str(),
+            DIFF_PATCH_PATHS | "submodules" | LFS_INVENTORY
+        ) && (self.repository_id.is_none() || self.expected_binding_generation.unwrap_or(0) == 0)
         {
             return Err(invalid(&format!(
                 "{} requires repository_id and a positive expected_binding_generation",

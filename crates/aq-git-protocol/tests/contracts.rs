@@ -328,11 +328,7 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     }
     assert_eq!(
         operations.len(),
-<<<<<<< HEAD
-        37,
-=======
-        38,
->>>>>>> refs/remotes/central/main
+        39,
         "update fixture catalogue when operation list changes"
     );
     assert_error_examples(&root, &catalog);
@@ -399,7 +395,6 @@ fn literal_tree_entry_schema_preserves_legacy_and_requires_unambiguous_options()
 }
 
 #[test]
-<<<<<<< HEAD
 fn lfs_inventory_requires_repository_generation_and_typed_commit() {
     let (root, catalog) = catalog();
     let schema = &catalog.0["request.schema.json"];
@@ -427,7 +422,9 @@ fn lfs_inventory_requires_repository_generation_and_typed_commit() {
         .unwrap()
         .remove("commit");
     assert!(!catalog.check(schema, &missing_commit, "request.schema.json"));
-=======
+}
+
+#[test]
 fn submodules_schema_requires_exact_binding_and_complete_parent_metadata() {
     let (root, catalog) = catalog();
     let load = |name| -> Value {
@@ -523,5 +520,4 @@ fn historical_child_requires_binding_mutation_and_exactly_one_authorized_source(
         invalid.as_object_mut().unwrap().remove(field);
         assert!(!catalog.check(schema, &invalid, "retained-commit.schema.json"));
     }
->>>>>>> refs/remotes/central/main
 }

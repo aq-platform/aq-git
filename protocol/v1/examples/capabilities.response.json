@@ -47,7 +47,7 @@
     ],
     "git": {
       "checkpoint_author": true,
-<<<<<<< HEAD
+      "direct_submodules": "committed_declarations_v1",
       "feature_profiles": [
         "no_attributes_v1",
         "lfs_v1"
@@ -58,9 +58,6 @@
         "fetch": false,
         "push": false
       }
-=======
-      "direct_submodules": "committed_declarations_v1"
->>>>>>> refs/remotes/central/main
     },
     "limits": {
       "diff_patch_bytes": 4194304,

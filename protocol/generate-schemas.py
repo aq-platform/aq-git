@@ -81,11 +81,7 @@ def write_request_schema():
     for op,key in ops.items():
         then={'properties':{'params':{'$ref':f'operations.schema.json#/$defs/{key}'}}}
         if defs[key].get('required') or 'oneOf' in defs[key]:then['required']=['params']
-<<<<<<< HEAD
-        if op in ('diff.patch.paths', 'lfs.inventory'):
-=======
-        if op in ('diff.patch.paths', 'submodules'):
->>>>>>> refs/remotes/central/main
+        if op in ('diff.patch.paths', 'submodules', 'lfs.inventory'):
             then['required'] += ['repository_id','expected_binding_generation']
             then['properties'].update(repository_id={'type':'string'},expected_binding_generation=uint(1))
         request['allOf'].append({'if':{'properties':{'operation':{'const':op}},'required':['operation']},'then':then})
@@ -113,11 +109,7 @@ def example_request(op):
         envelope['operation_id'] = operation
         if op not in rootops:
             envelope['expected_binding_generation'] = 0 if op == 'repo.register' else 1
-<<<<<<< HEAD
-    if op in ('diff.patch.paths', 'lfs.inventory'):
-=======
-    if op in ('diff.patch.paths', 'submodules'):
->>>>>>> refs/remotes/central/main
+    if op in ('diff.patch.paths', 'submodules', 'lfs.inventory'):
         envelope['expected_binding_generation'] = 1
     return envelope
 
@@ -137,12 +129,8 @@ retention=dict(version=1,id=handle,repository_id=uid,binding_generation=1,genera
 manifest=dict(format_version=1,repository_id=uid,repository_identity='fixture',binding_generation=1,transfer_id=handle,object_format='sha1',base=oid,source=other,prerequisites=[],bundle_size=128,bundle_sha256='c'*64,producer_installation_id=operation,reference_only=False,caller_correlation={})
 candidate=dict(candidate_id=handle,state='ready',base=oid,sources=[{'oid':other,'retention_handle':handle}],merge_profile='git-ort-v1',git_version='git version 2.43.0',commit=commit,supersedes=None,candidate=other,clean_prefix=other,conflict_step=None,conflicting_paths=[],conflict_paths_truncated=False,conflict_path_count=0,retention_handle=handle)
 results={
-<<<<<<< HEAD
- 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':False,'push':False}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
-=======
  'submodules':dict(repository_id=uid,repository_identity='fixture',binding_generation=1,commit=oid,gitmodules_blob=other,entries=[dict(path='deps/shared',oid=other,name='shared',declaration=dict(path='deps/shared',url='../child.git'))]),
- 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1'},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536),performance_acceptance='not_certified'),
->>>>>>> refs/remotes/central/main
+ 'capabilities':dict(protocol_version=1,state_format_version=1,operations=list(ops),git={'checkpoint_author':True,'direct_submodules':'committed_declarations_v1','feature_profiles':['no_attributes_v1','lfs_v1'],'lfs':{'pointer_discovery':True,'smudge':False,'fetch':False,'push':False}},limits=dict(diff_patch_bytes=4194304,diff_patch_max_paths=2048,diff_patch_path_bytes=65536,lfs_inventory_bytes=4194304,lfs_pointer_bytes=1024),performance_acceptance='not_certified'),
  'service.metrics':dict(git=dict(spawns=0,active=0,duration_micros=0,output_bytes=0,timeouts=0,output_limits=0),queries=dict(cache_bytes=0,cache_entries=0,object_exchanges=0)),
  'doctor':dict(state_format=1,inspected_operations=0,inspection_limit=1000,findings=[],process_incarnation=None),
  'repo.register':binding_result,'repo.show':binding_result,'repo.binding-update':dict(binding_result,binding_generation=2),
@@ -182,11 +170,7 @@ def write_response_examples():
         (ROOT/'examples'/f'{op.replace(".","-")}.response.json').write_text(json.dumps(response,indent=2)+'\n')
 
 write_response_examples()
-<<<<<<< HEAD
-errors=['unsupported_protocol','unsupported_feature','state_busy','state_incompatible','binding_conflict','idempotency_conflict','object_unavailable','observation_stale','prerequisite_missing','artifact_invalid','workspace_dirty','workspace_changed','conflicted','target_moved','operation_indeterminate','limit_exceeded','deadline_exceeded','overloaded','io_error','recovery_blocked','binding_in_use','retention_in_use','retention_released','not_found','not_a_file','too_large','invalid_path','lfs_pointer_invalid','lfs_pointer_inconsistent']
-=======
-errors=['unsupported_protocol','unsupported_feature','state_busy','state_incompatible','binding_conflict','idempotency_conflict','object_unavailable','observation_stale','prerequisite_missing','artifact_invalid','workspace_dirty','workspace_changed','conflicted','target_moved','operation_indeterminate','limit_exceeded','deadline_exceeded','overloaded','io_error','recovery_blocked','binding_in_use','retention_in_use','retention_released','not_found','not_a_file','too_large','invalid_submodules']
->>>>>>> refs/remotes/central/main
+errors=['unsupported_protocol','unsupported_feature','state_busy','state_incompatible','binding_conflict','idempotency_conflict','object_unavailable','observation_stale','prerequisite_missing','artifact_invalid','workspace_dirty','workspace_changed','conflicted','target_moved','operation_indeterminate','limit_exceeded','deadline_exceeded','overloaded','io_error','recovery_blocked','binding_in_use','retention_in_use','retention_released','not_found','not_a_file','too_large','invalid_path','lfs_pointer_invalid','lfs_pointer_inconsistent','invalid_submodules']
 error_dir=ROOT/'examples/errors';error_dir.mkdir(exist_ok=True)
 for code in errors:
     retry='safe_same_operation' if code in ['overloaded','state_busy','io_error','state_io','deadline_exceeded'] else 'refresh_inputs' if code in ['binding_conflict','target_moved','workspace_changed','object_unavailable','observation_stale','prerequisite_missing','generation_conflict'] else 'reconcile_first' if code=='operation_indeterminate' else 'manual'
