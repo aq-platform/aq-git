@@ -328,7 +328,7 @@ fn every_operation_has_strict_parameter_schema_and_wire_fixtures() {
     }
     assert_eq!(
         operations.len(),
-        36,
+        37,
         "update fixture catalogue when operation list changes"
     );
     assert_error_examples(&root, &catalog);
@@ -392,4 +392,50 @@ fn literal_tree_entry_schema_preserves_legacy_and_requires_unambiguous_options()
     ] {
         assert!(!catalog.check(schema, &params, "operations.schema.json"));
     }
+}
+
+#[test]
+fn submodules_schema_requires_exact_binding_and_complete_parent_metadata() {
+    let (root, catalog) = catalog();
+    let load = |name| -> Value {
+        serde_json::from_slice(&std::fs::read(root.join("examples").join(name)).unwrap()).unwrap()
+    };
+    let request = load("submodules.request.json");
+    let decoded = decode_request(&serde_json::to_vec(&request).unwrap()).unwrap();
+    assert!(!decoded.is_mutation());
+    assert!(decoded.operation_id.is_none());
+    for field in ["repository_id", "expected_binding_generation"] {
+        let mut invalid = request.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(!catalog.check(
+            &catalog.0["request.schema.json"],
+            &invalid,
+            "request.schema.json"
+        ));
+    }
+    let schema = &catalog.0["submodules.schema.json"];
+    let result = load("submodules.response.json")["result"].clone();
+    assert!(catalog.check(schema, &result, "submodules.schema.json"));
+    for field in [
+        "repository_id",
+        "repository_identity",
+        "binding_generation",
+        "commit",
+        "gitmodules_blob",
+        "entries",
+    ] {
+        let mut invalid = result.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(
+            !catalog.check(schema, &invalid, "submodules.schema.json"),
+            "{field}"
+        );
+    }
+    let mut plain = result;
+    plain["gitmodules_blob"] = Value::Null;
+    plain["entries"] = serde_json::json!([]);
+    assert!(catalog.check(schema, &plain, "submodules.schema.json"));
+    plain["binding_generation"] = Value::from(0);
+    assert!(!catalog.check(schema, &plain, "submodules.schema.json"));
 }

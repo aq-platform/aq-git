@@ -436,3 +436,104 @@ fn socket_publication_engine_crash_after_real_push_never_repushes_on_restart() {
     assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), source);
     restarted.stop();
 }
+
+#[test]
+fn submodules_capability_and_parent_only_wire_success_and_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::start(temp.path().join("state"), temp.path().join("git.sock"));
+    let repo = uuid::Uuid::new_v4().to_string();
+    runtime.call(
+        &repo,
+        "repo.register",
+        json!({"identity":"parent-project","mode":"worker"}),
+    );
+    let capability = exchange(
+        &runtime.socket,
+        &json!({"protocol_version":1,"request_id":"discover-submodules","operation":"capabilities"}),
+    );
+    assert!(
+        capability["result"]["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("submodules"))
+    );
+    assert_eq!(
+        capability["result"]["git"]["direct_submodules"],
+        "committed_declarations_v1"
+    );
+    let seed = temp.path().join("parent");
+    std::fs::create_dir(&seed).unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    std::fs::write(
+        seed.join(".gitmodules"),
+        "[submodule \"shared\"]\npath=deps/shared\nurl=../child.git\n",
+    )
+    .unwrap();
+    git(&seed, &["add", ".gitmodules"]);
+    // The child commit is deliberately absent: this reads only parent objects.
+    let a = "a".repeat(40);
+    git(
+        &seed,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{a},deps/shared"),
+        ],
+    );
+    git(&seed, &["commit", "-m", "pinned parent"]);
+    let parent = git(&seed, &["rev-parse", "HEAD"]);
+    let pool = runtime
+        .root
+        .join(format!("repositories/{repo}/objects.git"));
+    git(
+        &pool,
+        &["fetch", seed.to_str().unwrap(), "main:refs/heads/retained"],
+    );
+    let query = |commit: &str| {
+        let input = temp.path().join("submodules.request.json");
+        std::fs::write(&input, serde_json::to_vec(
+            &json!({"protocol_version":1,"request_id":"read-submodules","operation":"submodules",
+                "repository_id":repo,"expected_binding_generation":1,"params":{"commit":oid(commit)}})
+        ).unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_aq-git"))
+            .arg("--socket")
+            .arg(&runtime.socket)
+            .arg("--input")
+            .arg(input)
+            .arg("--json")
+            .arg("submodules")
+            .output()
+            .unwrap();
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            output.status.success(),
+            response["ok"] == true,
+            "{response}"
+        );
+        response
+    };
+    let response = query(&parent);
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["commit"], oid(&parent));
+    assert_eq!(response["result"]["entries"][0]["oid"], oid(&a));
+    assert_eq!(response["result"]["entries"][0]["path"], "deps/shared");
+    assert!(response.get("operation_id").is_none());
+    std::fs::write(
+        seed.join(".gitmodules"),
+        "[submodule \"shared\"]\npath=deps/moved\nurl=../private-command.git\n",
+    )
+    .unwrap();
+    git(&seed, &["commit", "-am", "mismatched declaration"]);
+    let invalid = git(&seed, &["rev-parse", "HEAD"]);
+    git(
+        &pool,
+        &["fetch", seed.to_str().unwrap(), "main:refs/heads/retained"],
+    );
+    let response = query(&invalid);
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(response["error"]["code"], "invalid_submodules");
+    assert_eq!(response["error"]["details"]["path"], "deps/moved");
+    assert!(!response.to_string().contains("private-command"));
+    assert_eq!(query(&parent)["ok"], true);
+}

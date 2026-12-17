@@ -39,6 +39,7 @@ fn typed(hex: &str) -> Value {
 }
 fn validate_query_options(r: &Request) -> Result<()> {
     let allowed: &[&str] = match r.operation.as_str() {
+        "submodules" => &["commit"],
         "inspect" => &["oid"],
         "tree" => &["oid", "limit", "recursive", "entry"],
         "diff" => &["base", "target", "limit"],
