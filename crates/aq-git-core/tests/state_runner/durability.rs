@@ -232,3 +232,94 @@ fn live_storage_sampling_does_not_follow_transient_links_and_rejects_residual_li
         "pre-existing over-quota bytes must fail before spawn"
     );
 }
+#[test]
+fn drop_releases_owner_lock_despite_forked_holder_unless_retained_across_fork() {
+    use std::os::fd::FromRawFd;
+    struct InheritedHolder {
+        pid: libc::pid_t,
+        release: Option<std::fs::File>,
+    }
+    impl InheritedHolder {
+        fn spawn() -> Self {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                // Async-signal-safe only: hold inherited O_CLOEXEC descriptors
+                // open like a sibling thread's child between fork and exec.
+                unsafe {
+                    libc::close(fds[1]);
+                    let mut byte = 0u8;
+                    let _ = libc::read(fds[0], (&raw mut byte).cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            unsafe {
+                libc::close(fds[0]);
+            }
+            Self {
+                pid,
+                release: Some(unsafe { std::fs::File::from_raw_fd(fds[1]) }),
+            }
+        }
+        fn finish(mut self) {
+            drop(self.release.take());
+            let mut status = 0;
+            loop {
+                let waited = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+                if waited == self.pid {
+                    break;
+                }
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::Interrupted
+                );
+            }
+            self.pid = 0;
+        }
+    }
+    impl Drop for InheritedHolder {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            if self.pid > 0 {
+                let mut status = 0;
+                unsafe {
+                    libc::waitpid(self.pid, &mut status, 0);
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(dir.path()).unwrap();
+    assert_eq!(
+        StateRoot::open(dir.path()).err().unwrap().code,
+        "state_busy"
+    );
+    let holder = InheritedHolder::spawn();
+    drop(root);
+    // Clean drop releases the owner lock immediately even while the forked
+    // child still holds a duplicate O_CLOEXEC descriptor.
+    let reopened = StateRoot::open(dir.path()).unwrap();
+    // When that child later closes its old descriptor, the new owner lock
+    // remains exclusively held.
+    holder.finish();
+    assert_eq!(
+        StateRoot::open(dir.path()).err().unwrap().code,
+        "state_busy"
+    );
+
+    // When a caller opts into cross-fork shared lock ownership (like the CLI
+    // guard/engine pair), dropping in one process must keep the lock held until
+    // the forked peer exits.
+    reopened.retain_lock_across_fork();
+    let shared_holder = InheritedHolder::spawn();
+    drop(reopened);
+    assert_eq!(
+        StateRoot::open(dir.path()).err().unwrap().code,
+        "state_busy"
+    );
+    shared_holder.finish();
+    assert!(StateRoot::open(dir.path()).is_ok());
+}

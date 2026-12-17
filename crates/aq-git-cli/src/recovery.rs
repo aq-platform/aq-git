@@ -13,6 +13,10 @@ pub(super) fn guard(
             "recovered: previous incarnation {previous} stopped (owner lock acquired); new incarnation {incarnation}"
         );
     }
+    // Both guard and engine intentionally share this open file description;
+    // keep the lock tied to descriptor closure until both processes and all
+    // descendants exit so neither side unlocks the other on drop.
+    state.retain_lock_across_fork();
     let engine = unsafe { libc::fork() };
     if engine < 0 {
         return Err(std::io::Error::last_os_error().into());
