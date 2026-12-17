@@ -309,10 +309,15 @@ impl RepositoryManager {
         Ok(binding)
     }
     pub fn checked_binding(&self, r: &Request) -> Result<Binding> {
-        if r.operation == DIFF_PATCH_PATHS && r.expected_binding_generation.unwrap_or(0) == 0 {
+        if matches!(r.operation.as_str(), DIFF_PATCH_PATHS | "submodules")
+            && r.expected_binding_generation.unwrap_or(0) == 0
+        {
             return Err(Error::new(
                 "invalid_request",
-                "diff.patch.paths requires a positive expected_binding_generation",
+                format!(
+                    "{} requires a positive expected_binding_generation",
+                    r.operation
+                ),
             ));
         }
         let b = self.binding(
@@ -359,7 +364,7 @@ impl RepositoryManager {
             "repo.sync" => self.sync_shared(r, &b),
             "repo.observation" => self.observation(r, &b),
             "inspect" | "tree" | "diff" | "diff.patch" | DIFF_PATCH_PATHS | "blob" | "contains"
-            | "batch" | "query.batch" => self.query(r, &b),
+            | "submodules" | "batch" | "query.batch" => self.query(r, &b),
             _ => Err(Error::new(
                 "unsupported_feature",
                 "Repository operation is not enabled",
@@ -388,6 +393,7 @@ pub const OPERATIONS: &[&str] = &[
     "diff.patch",
     DIFF_PATCH_PATHS,
     "blob",
+    "submodules",
     "contains",
     "query.batch",
 ];
@@ -424,6 +430,7 @@ fn validate_parameters(r: &Request) -> Result<()> {
         "repo.binding-update" => &["binding", "reason"],
         "repo.sync" => &["refs", "min_started_at_ms"],
         "repo.observation" => &["refs", "max_age_ms"],
+        "submodules" => &["commit"],
         "inspect" => &["oid"],
         "tree" => &["oid", "limit", "recursive", "entry"],
         "diff" => &["base", "target", "limit"],

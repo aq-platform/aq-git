@@ -335,6 +335,18 @@
       },
       "required": []
     },
+    "submodules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/oid"
+        }
+      },
+      "required": [
+        "commit"
+      ]
+    },
     "inspect": {
       "type": "object",
       "additionalProperties": false,

@@ -15,6 +15,7 @@
       "repo.sync",
       "repo.retain_ref",
       "repo.observation",
+      "submodules",
       "inspect",
       "tree",
       "diff",
@@ -44,7 +45,8 @@
       "recovery.clear-fence"
     ],
     "git": {
-      "checkpoint_author": true
+      "checkpoint_author": true,
+      "direct_submodules": "committed_declarations_v1"
     },
     "limits": {
       "diff_patch_bytes": 4194304,

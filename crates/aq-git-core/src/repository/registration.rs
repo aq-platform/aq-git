@@ -227,3 +227,250 @@ fn validate_initial_binding(b: &Binding) -> Result<()> {
     }
     Ok(())
 }
+
+/// Inspect only the selected parent's objects. URLs are inert metadata: this
+/// never opens a child repository, follows includes or invokes submodule update.
+pub(super) fn direct_submodules(
+    git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
+    commit: &str,
+) -> Result<(Option<String>, Vec<Value>)> {
+    let raw = git(vec![
+        "ls-tree".into(),
+        "-rzt".into(),
+        "--full-tree".into(),
+        commit.into(),
+    ])?;
+    let mut tree = BTreeMap::new();
+    for record in raw.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let (header, path) = record.split_at(
+            record
+                .iter()
+                .position(|b| *b == b'\t')
+                .ok_or_else(|| submodule_error("", "malformed tree entry"))?,
+        );
+        let path = std::str::from_utf8(&path[1..])
+            .map_err(|_| submodule_error("", "non-UTF-8 tree path"))?;
+        let fields = std::str::from_utf8(header)
+            .map_err(|_| submodule_error(path, "malformed tree header"))?
+            .split(' ')
+            .collect::<Vec<_>>();
+        if fields.len() != 3 || fields[2].len() != 40 {
+            return Err(submodule_error(path, "malformed tree header"));
+        }
+        if tree
+            .insert(
+                path.to_owned(),
+                (fields[0].to_owned(), fields[2].to_owned()),
+            )
+            .is_some()
+        {
+            return Err(submodule_error(path, "duplicate tree destination"));
+        }
+    }
+    let pins = tree
+        .iter()
+        .filter(|(_, (mode, _))| mode == "160000")
+        .map(|(path, (_, oid))| (path.clone(), oid.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let metadata = tree.get(".gitmodules");
+    if metadata.is_none() && pins.is_empty() {
+        return Ok((None, vec![]));
+    }
+    let (mode, blob) = metadata.ok_or_else(|| {
+        submodule_error(
+            pins.keys()
+                .next()
+                .map(String::as_str)
+                .unwrap_or(".gitmodules"),
+            "missing committed .gitmodules",
+        )
+    })?;
+    if !matches!(mode.as_str(), "100644" | "100755") {
+        return Err(submodule_error(
+            ".gitmodules",
+            "metadata is not a regular blob",
+        ));
+    }
+    let size = git(vec!["cat-file".into(), "-s".into(), blob.clone()])?;
+    if std::str::from_utf8(&size)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_none_or(|n| n > 65_536)
+    {
+        return Err(submodule_error(".gitmodules", "metadata exceeds 64 KiB"));
+    }
+    // Git parses quoting, escapes, continuations and section/key case. Never
+    // expose its stderr: malformed input can contain a sensitive URL.
+    let config = git(vec![
+        "config".into(),
+        "--no-includes".into(),
+        "--blob".into(),
+        blob.clone(),
+        "--null".into(),
+        "--list".into(),
+    ])
+    .map_err(|error| {
+        if error.code == "git_failed" {
+            submodule_error(".gitmodules", "invalid Git config")
+        } else {
+            error
+        }
+    })?;
+    let declarations = parse_submodule_config(&config)?;
+    let mut destinations = BTreeMap::new();
+    for (name, declaration) in declarations {
+        let path = declaration
+            .get("path")
+            .ok_or_else(|| submodule_error(".gitmodules", "declaration missing path"))?;
+        validate_submodule_path(path)?;
+        if declaration.get("url").is_none_or(|s| s.is_empty()) {
+            return Err(submodule_error(path, "declaration missing URL"));
+        }
+        if destinations
+            .insert(path.clone(), (name, declaration.clone()))
+            .is_some()
+        {
+            return Err(submodule_error(path, "duplicate declaration destination"));
+        }
+    }
+    let mut aliases = BTreeMap::<String, usize>::new();
+    for path in tree.keys() {
+        *aliases.entry(path.to_ascii_lowercase()).or_default() += 1;
+    }
+    let mut seen = std::collections::BTreeSet::<String>::new();
+    for path in destinations.keys().chain(pins.keys()) {
+        validate_submodule_path(path)?;
+        let alias = path.to_ascii_lowercase();
+        if seen.iter().any(|p| {
+            p != &alias
+                && (alias.starts_with(&format!("{p}/")) || p.starts_with(&format!("{alias}/")))
+        }) {
+            return Err(submodule_error(path, "overlapping destinations"));
+        }
+        seen.insert(alias.clone());
+        if aliases.get(&alias).is_some_and(|count| *count > 1) {
+            return Err(submodule_error(
+                path,
+                "destination aliases another tree path",
+            ));
+        }
+        let components = path.split('/').collect::<Vec<_>>();
+        for n in 1..components.len() {
+            let ancestor = components[..n].join("/");
+            if aliases
+                .get(&ancestor.to_ascii_lowercase())
+                .is_some_and(|count| *count > 1)
+            {
+                return Err(submodule_error(path, "ancestor aliases another tree path"));
+            }
+            if tree.get(&ancestor).is_none_or(|(mode, _)| mode != "040000") {
+                return Err(submodule_error(
+                    path,
+                    "ancestor is missing or is not a tree (including symlinks)",
+                ));
+            }
+        }
+        if !pins.contains_key(path) {
+            return Err(submodule_error(
+                path,
+                "declaration does not match a gitlink",
+            ));
+        }
+        if !destinations.contains_key(path) {
+            return Err(submodule_error(path, "gitlink has no declaration"));
+        }
+    }
+    let entries = pins
+        .into_iter()
+        .map(|(path, oid)| {
+            let (name, declaration) = &destinations[&path];
+            json!({"path":path,"oid":{"algorithm":"sha1","hex":oid},
+            "name":name,"declaration":declaration})
+        })
+        .collect();
+    Ok((Some(blob.clone()), entries))
+}
+
+fn submodule_error(path: &str, reason: &str) -> Error {
+    Error::new(
+        "invalid_submodules",
+        "Invalid committed submodule declarations",
+    )
+    .details(json!({"path":path,"reason":reason}))
+}
+
+fn validate_submodule_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|p| {
+            p.is_empty()
+                || p == "."
+                || p == ".."
+                || p.eq_ignore_ascii_case(".git")
+                || p.ends_with(['.', ' '])
+        })
+    {
+        return Err(submodule_error(path, "unsafe or aliased destination"));
+    }
+    Ok(())
+}
+
+fn parse_submodule_config(config: &[u8]) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let mut declarations = BTreeMap::<String, BTreeMap<String, String>>::new();
+    for item in config.split(|b| *b == 0).filter(|item| !item.is_empty()) {
+        let invalid = || submodule_error(".gitmodules", "ambiguous or unsupported config");
+        let text = std::str::from_utf8(item).map_err(|_| invalid())?;
+        let (key, value) = text.split_once('\n').unwrap_or((text, "true"));
+        let (name, field) = key
+            .strip_prefix("submodule.")
+            .and_then(|key| key.rsplit_once('.'))
+            .ok_or_else(invalid)?;
+        if name.is_empty()
+            || name.chars().any(char::is_control)
+            || !matches!(
+                field,
+                "path"
+                    | "url"
+                    | "branch"
+                    | "update"
+                    | "ignore"
+                    | "shallow"
+                    | "fetchrecursesubmodules"
+                    | "recommendshallow"
+                    | "active"
+            )
+        {
+            return Err(invalid());
+        }
+        if !text.contains('\n')
+            && !matches!(
+                field,
+                "shallow" | "fetchrecursesubmodules" | "recommendshallow" | "active"
+            )
+        {
+            return Err(invalid());
+        }
+        let declaration = declarations.entry(name.to_owned()).or_default();
+        if declaration.insert(field.into(), value.into()).is_some() {
+            return Err(submodule_error(
+                declaration
+                    .get("path")
+                    .map(String::as_str)
+                    .unwrap_or(".gitmodules"),
+                "duplicate declaration key",
+            ));
+        }
+        if field == "update" && !matches!(value, "checkout" | "rebase" | "merge" | "none") {
+            return Err(submodule_error(
+                declaration
+                    .get("path")
+                    .map(String::as_str)
+                    .unwrap_or(".gitmodules"),
+                "unsafe update strategy",
+            ));
+        }
+    }
+    Ok(declarations)
+}

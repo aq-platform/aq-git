@@ -16,8 +16,22 @@ impl RepositoryManager {
             "tree" => self.query_tree(b, p),
             "diff" => self.query_diff(b, p),
             "blob" => self.query_blob(b, p),
+            "submodules" => self.query_submodules(b, p),
             _ => Err(Error::new("unsupported_feature", "Unknown query")),
         }
+    }
+    fn query_submodules(&self, b: &Binding, p: &Value) -> Result<Value> {
+        let commit = oid(p, "commit")?;
+        self.require_commit(b, &commit)?;
+        let (metadata, entries) = super::super::registration::direct_submodules(
+            &mut |args| self.git(&b.repository_id, args),
+            &commit,
+        )?;
+        Ok(
+            json!({"repository_id":b.repository_id,"binding_generation":b.binding_generation,
+            "repository_identity":b.identity,"commit":typed(&commit),
+            "gitmodules_blob":metadata.map(|hex| typed(&hex)),"entries":entries}),
+        )
     }
     fn query_contains(&self, b: &Binding, p: &Value) -> Result<Value> {
         let id = &b.repository_id;

@@ -311,12 +311,13 @@ impl Request {
                 "Registration requires expected_binding_generation zero",
             ));
         }
-        if self.operation == DIFF_PATCH_PATHS
+        if matches!(self.operation.as_str(), DIFF_PATCH_PATHS | "submodules")
             && (self.repository_id.is_none() || self.expected_binding_generation.unwrap_or(0) == 0)
         {
-            return Err(invalid(
-                "diff.patch.paths requires repository_id and a positive expected_binding_generation",
-            ));
+            return Err(invalid(&format!(
+                "{} requires repository_id and a positive expected_binding_generation",
+                self.operation
+            )));
         }
         Ok(())
     }
