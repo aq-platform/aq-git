@@ -277,11 +277,7 @@ fn classify_push_error(stderr: &[u8]) -> Error {
     let (code, message) = if diagnostic.contains("expected oid")
         || diagnostic.contains("size mismatch")
         || diagnostic.contains("does not match")
-<<<<<<< HEAD
-        || contains_status(&diagnostic, "422")
-=======
         || has_status(&diagnostic, "422")
->>>>>>> refs/remotes/central/main
     {
         (
             "lfs_object_corrupt",
@@ -294,13 +290,8 @@ fn classify_push_error(stderr: &[u8]) -> Error {
         || diagnostic.contains("credential fill")
         || diagnostic.contains("access denied")
         || diagnostic.contains("forbidden")
-<<<<<<< HEAD
-        || contains_status(&diagnostic, "401")
-        || contains_status(&diagnostic, "403")
-=======
         || has_status(&diagnostic, "401")
         || has_status(&diagnostic, "403")
->>>>>>> refs/remotes/central/main
     {
         (
             "lfs_remote_denied",
@@ -315,18 +306,6 @@ fn classify_push_error(stderr: &[u8]) -> Error {
     Error::new(code, message)
 }
 
-<<<<<<< HEAD
-/// Matches an HTTP status code only as a standalone token, so digits inside the signed
-/// URLs, expiry stamps, ports and object IDs that git-lfs echoes never select a class.
-fn contains_status(diagnostic: &str, status: &str) -> bool {
-    diagnostic.match_indices(status).any(|(start, _)| {
-        let bytes = diagnostic.as_bytes();
-        let before = start.checked_sub(1).map(|i| bytes[i]);
-        let after = bytes.get(start + status.len()).copied();
-        !before.is_some_and(|b| b.is_ascii_alphanumeric())
-            && !after.is_some_and(|b| b.is_ascii_alphanumeric())
-    })
-=======
 /// Drops every word that contains a URL. Transfer failures quote the signed
 /// action URL, whose port, expiry and signature carry arbitrary digits.
 fn without_urls(diagnostic: &str) -> String {
@@ -348,26 +327,10 @@ fn has_status(diagnostic: &str, status: &str) -> bool {
     diagnostic
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|token| token == status)
->>>>>>> refs/remotes/central/main
 }
 
 #[cfg(test)]
 mod tests {
-<<<<<<< HEAD
-    use super::classify_push_error;
-
-    #[test]
-    fn push_error_status_codes_ignore_digits_inside_urls_and_oids() {
-        let code = |stderr: &str| classify_push_error(stderr.as_bytes()).code;
-        let pipe = "lfs: put \"https://127.0.0.1:4220/objects/a4031b?op=upload&expires=1797554035&signature=e4220f\": write tcp 127.0.0.1:39636->127.0.0.1:4220: write: broken pipe";
-        assert_eq!(code(pipe), "lfs_object_unavailable");
-        assert_eq!(
-            code("[1b9c] fixture upload denied: [403] fixture upload denied"),
-            "lfs_remote_denied"
-        );
-        assert_eq!(code("http: 401 unauthorized"), "lfs_remote_denied");
-        assert_eq!(code("verify failed: [422] rejected"), "lfs_object_corrupt");
-=======
     use super::*;
 
     fn code(stderr: &str) -> String {
@@ -412,6 +375,5 @@ mod tests {
             code("Uploaded object size mismatch\n"),
             "lfs_object_corrupt"
         );
->>>>>>> refs/remotes/central/main
     }
 }

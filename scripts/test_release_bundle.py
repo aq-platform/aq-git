@@ -376,6 +376,21 @@ class ReleaseBundleTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual(json.loads(stderr)["error"], "invalid_expected_commit")
 
+    def test_live_scenarios_require_both_clients_and_fail_on_fixture_errors(self):
+        bundle_dir, _ = self.build_valid_bundle()
+        args = (
+            "verify", "--bundle-dir", str(bundle_dir), "--expected-commit", self.commit,
+            "--allow-test-provenance", "--run-live-scenarios", "--git-executable", str(self.git),
+        )
+        code, _, stderr = self.run_cli(*args)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stderr)["error"], "invalid_arguments")
+
+        # The binary double passes the capability probe. It fails the first live operation.
+        code, _, stderr = self.run_cli(*args, "--git-lfs-executable", str(self.fake_lfs))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stderr)["error"], "scenario_failed")
+
     def test_hash_only_development_manifest_rejected_by_verify(self):
         bundle_dir, _ = self.build_valid_bundle()
         names = release_bundle.bundle_filenames(self.commit, "linux-x86_64")

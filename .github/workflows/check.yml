@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           cargo test -p aq-git-core --test artifact --locked lfs_range
           cargo test -p aq-git-cli --test process --locked source_exchange
-      - name: Official Git LFS publication tests
+      - name: Official Git LFS publication and combined checkout tests
         run: |
           set -euo pipefail
           # Streams test output so failures stay visible, then fails if no test ran.
@@ -79,25 +79,9 @@ jobs:
           test -x "$AQ_GIT_TEST_GIT_LFS"
           "$AQ_GIT_TEST_GIT" --version
           "$AQ_GIT_TEST_GIT_LFS" version
-<<<<<<< HEAD
-          output="$(cargo test -p aq-git-core --test publication --locked lfs_official_client_publish)"
-          printf '%s\n' "$output"
-          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
-          output="$(cargo test -p aq-git-cli --test scenario --locked lfs_official_client_publish)"
-          printf '%s\n' "$output"
-          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
-      - name: Combined parent gitlink and child LFS checkout scenario
-        run: |
-          set -euo pipefail
-          test -x "$AQ_GIT_TEST_GIT"
-          test -x "$AQ_GIT_TEST_GIT_LFS"
-          output="$(cargo test -p aq-git-cli --test scenario --locked combined_parent_gitlink_and_child_lfs_checkout_scenario)"
-          printf '%s\n' "$output"
-          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
-=======
           run_selected cargo test -p aq-git-core --test publication --locked lfs_official_client_publish
           run_selected cargo test -p aq-git-cli --test scenario --locked lfs_official_client_publish
->>>>>>> refs/remotes/central/main
+          run_selected cargo test -p aq-git-cli --test scenario --locked combined_parent_gitlink_and_child_lfs_checkout_scenario
       - run: scripts/check-all
       - run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -107,8 +91,8 @@ jobs:
         run: |
           set -euo pipefail
           commit="$(git rev-parse HEAD)"
-          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            test "$commit" = "${{ github.sha }}"
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            test "$commit" = "$GITHUB_SHA"
           fi
           bundle_dir="${RUNNER_TEMP}/release-bundle"
           rm -rf "$bundle_dir"
@@ -132,6 +116,31 @@ jobs:
             --probe-binary
           (cd "$bundle_dir" && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
           cat "$bundle_dir/verification-summary.json"
+      - name: Verify the release executable in a Linux runtime image
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          bundle_dir="${RUNNER_TEMP}/release-bundle"
+          git_exec_path="$("$AQ_GIT_TEST_GIT" --exec-path)"
+          context="$(mktemp -d)"
+          trap 'rm -rf "$context"' EXIT
+          docker build --tag aq-git-release-check --file - "$context" <<'DOCKERFILE'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends git libcurl4t64 python3 \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,mode=1777 \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$AQ_GIT_TEST_GIT,dst=/usr/local/bin/git,readonly" \
+            --mount "type=bind,src=$AQ_GIT_TEST_GIT_LFS,dst=/usr/local/bin/git-lfs,readonly" \
+            --mount "type=bind,src=$git_exec_path,dst=$git_exec_path,readonly" \
+            --mount "type=bind,src=$bundle_dir,dst=/release,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/scripts/release-bundle,dst=/release-bundle,readonly" \
+            aq-git-release-check python3 /release-bundle verify --bundle-dir /release \
+            --expected-commit "$commit" --git-executable /usr/local/bin/git \
+            --git-lfs-executable /usr/local/bin/git-lfs --run-live-scenarios \
+            | tee "$context/image-verification.json"
+          mv "$context/image-verification.json" "$bundle_dir/image-verification.json"
       - name: Retain sanitized verification summary
         if: always() && steps.release_bundle.outputs.has_summary == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -139,6 +148,7 @@ jobs:
           name: aq-git-verification-${{ github.sha }}
           path: |
             ${{ runner.temp }}/release-bundle/verification-summary.json
+            ${{ runner.temp }}/release-bundle/image-verification.json
             ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json
             ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json.sha256
       - name: Publish immutable release inputs on protected main

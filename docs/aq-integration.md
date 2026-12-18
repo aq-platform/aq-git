@@ -36,15 +36,24 @@ The process demonstration is executable with `cargo test -p aq-git-cli --test sc
 
 ## Immutable build consumption
 
-Protected `main` runs of [`.github/workflows/check.yml`](../.github/workflows/check.yml) assemble and verify commit-addressed release inputs with [`scripts/release-bundle`](../scripts/release-bundle) and publish them only from protected `main` as the authenticated GitHub Actions artifact `aq-git-release-<commit>`. Pull-request runs never publish release inputs and never write releases; they retain only the sanitized `aq-git-verification-<commit>` summary.
+The [correctness workflow](../.github/workflows/check.yml) assembles commit-addressed release inputs and exercises the packaged executable in a Linux runtime image. A successful push run on protected `main` publishes the authenticated GitHub Actions artifact `aq-git-release-<commit>`. Pull requests retain sanitized verification evidence in `aq-git-verification-<commit>`.
 
-Consumers such as `aq-server` must pin an exact 40-hex commit SHA (never a moving tag) and retrieve the artifact over an authenticated channel (or rebuild deterministically from `aq-git-<commit>-source.tar.gz` using `cargo build --release --locked`), then verify checksums, archive commit/inventory, source-to-binary build provenance, client version requirements (`git >= 2.43`, `git-lfs >= 3.6.1`), and live capabilities:
+Set `commit` to the exact 40-hex revision approved for the consuming image. From an authenticated `gh` session, resolve a successful push run of `check.yml` on `main` for that commit. Run the verifier from a trusted `aq-git` source checkout.
 
 ```sh
-gh run download <PROTECTED_MAIN_RUN_ID> --repo aq-platform/aq-git --name aq-git-release-<COMMIT> --dir /tmp/aq-git-bundle
-(cd /tmp/aq-git-bundle && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
-scripts/release-bundle verify --bundle-dir /tmp/aq-git-bundle --expected-commit <COMMIT> \
+set -euo pipefail
+repo=aq-platform/aq-git
+run=$(gh run list --repo "$repo" --workflow check.yml --branch main --event push \
+  --commit "$commit" --status success --limit 1 --json databaseId --jq '.[].databaseId')
+test -n "$run"
+bundle_dir=$(mktemp -d)
+gh run download "$run" --repo "$repo" --name "aq-git-release-$commit" --dir "$bundle_dir"
+(cd "$bundle_dir" && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
+chmod 0755 "$bundle_dir/aq-git-$commit-linux-x86_64"
+scripts/release-bundle verify --bundle-dir "$bundle_dir" --expected-commit "$commit" \
   --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs --probe-binary
 ```
+
+GitHub Actions downloads files with mode `0644`. The `chmod` restores the executable bit after the checksum check. The authenticated workflow run provides the trust for the build record. The verifier checks the archive revision and inventory, executable digest, source-to-binary build record, client requirements, and live capabilities. To rebuild from the verified source archive, use the locked Cargo command and Rust toolchain recorded in the build record.
 
 Verification fails on moving tags, hash-only development manifests lacking build provenance, missing or drifted capabilities, stale or mismatched files, and corrupt archives.

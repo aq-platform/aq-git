@@ -1671,6 +1671,7 @@ def build_bundle(args):
         git_executable=git_executable,
         git_lfs_executable=git_lfs_executable,
         probe_binary=True,
+        run_live_scenarios=False,
         allow_test_provenance=(args.test_builder is not None),
         allow_without_git_lfs=args.allow_without_git_lfs,
     )
@@ -1679,6 +1680,8 @@ def build_bundle(args):
 
 
 def verify_bundle(args):
+    if args.run_live_scenarios and (args.git_executable is None or args.git_lfs_executable is None):
+        fail("invalid_arguments", "--run-live-scenarios requires --git-executable and --git-lfs-executable")
     commit = args.expected_commit
     if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
         fail(
@@ -1844,7 +1847,7 @@ def verify_bundle(args):
 
     # Optionally execute the bundle binary to verify live CLI identity, capabilities, and lfs.probe match.
     live_probe = None
-    if args.probe_binary:
+    if args.probe_binary or args.run_live_scenarios:
         if args.git_executable is None:
             fail("invalid_arguments", "--probe-binary requires --git-executable")
         cli_version, live_caps, live_lfs_probe = probe_cli_binary(
@@ -1872,6 +1875,11 @@ def verify_bundle(args):
                 fail("capability_mismatch", f"Live binary git.{key} differs from capability manifest")
         live_probe = {"cli_version": cli_version, "lfs_probe": live_lfs_probe}
 
+    live_scenarios = None
+    if args.run_live_scenarios:
+        live_scenarios = run_live_scenarios(binary_path, args.git_executable, args.git_lfs_executable)
+        check_sanitized(live_scenarios, "live scenario outcomes")
+
     return {
         "status": "verified",
         "source_revision": commit,
@@ -1884,6 +1892,7 @@ def verify_bundle(args):
         "protocol_example_counts": archive_check["protocol_example_counts"],
         "capabilities_verified": caps_check,
         "live_probe": live_probe,
+        "live_scenarios": live_scenarios,
     }
 
 
@@ -1916,6 +1925,8 @@ def build_parser():
     p_verify.add_argument("--git-executable", type=Path, help="Absolute git path for tar commit check and --probe-binary")
     p_verify.add_argument("--git-lfs-executable", type=Path, help="Absolute git-lfs path for --probe-binary")
     p_verify.add_argument("--probe-binary", action="store_true", help="Run the bundle binary to verify live CLI identity and capabilities")
+    p_verify.add_argument("--run-live-scenarios", action="store_true",
+                          help="Probe the bundle binary and run all disposable checkout scenarios")
     p_verify.add_argument("--allow-test-provenance", action="store_true", help=argparse.SUPPRESS)
     p_verify.add_argument("--allow-without-git-lfs", action="store_true",
                           help="Permit verification of bundles built without git-lfs (offline driver tests only)")
