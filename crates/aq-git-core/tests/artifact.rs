@@ -189,6 +189,8 @@ impl Fixture {
 mod packs;
 #[path = "artifact/recovery.rs"]
 mod recovery;
+#[path = "artifact/release_history.rs"]
+mod release_history;
 #[test]
 fn complete_transfer_is_independent_and_replays() {
     let f = Fixture::new();
