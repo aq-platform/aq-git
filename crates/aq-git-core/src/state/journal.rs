@@ -5,7 +5,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,7 +34,13 @@ pub struct OperationRecord {
     pub updated_at: String,
 }
 type TransferKey = (String, String);
-pub(crate) type PendingImports = BTreeMap<TransferKey, BTreeSet<String>>;
+type PendingImports = BTreeMap<TransferKey, BTreeSet<String>>;
+
+#[derive(Default)]
+pub(crate) struct PendingImportIndex {
+    entries: Mutex<PendingImports>,
+    ready: AtomicBool,
+}
 
 impl OperationRecord {
     pub(crate) fn pending_import(&self) -> Option<(&str, &str)> {
@@ -86,22 +95,40 @@ impl StateRoot {
     pub(crate) fn index_pending_imports(
         &self,
         operation_ids: impl FnOnce() -> Result<Vec<String>>,
-    ) -> Result<()> {
-        // Serialize the initial snapshot with journal writers on this state root.
-        let _guard = crate::git::lock_with_deadline(&self.inner.mutex)?;
-        if self.inner.pending_imports.get().is_some() {
-            return Ok(());
-        }
-        let mut index = PendingImports::new();
-        for id in operation_ids()? {
+        mut stop_requested: impl FnMut() -> bool,
+    ) -> Result<bool> {
+        let (index, ids) = {
+            // Stabilize the directory listing with journal writers. Register the index
+            // here so later writes can contribute while the records are scanned.
+            let _guard = crate::git::lock_with_deadline(&self.inner.mutex)?;
+            if let Some(index) = self.inner.pending_imports.get() {
+                return Ok(index.ready.load(Ordering::Acquire));
+            }
+            let index = self
+                .inner
+                .pending_imports
+                .get_or_init(PendingImportIndex::default);
+            (index, operation_ids()?)
+        };
+        let mut snapshot = PendingImports::new();
+        for id in ids {
+            if stop_requested() {
+                return Ok(false);
+            }
             if let Some(record) = self.operation(&id)?
                 && let Some(key) = record.pending_import_key()
             {
-                index.entry(key).or_default().insert(id);
+                snapshot.entry(key).or_default().insert(id);
             }
         }
-        self.inner.pending_imports.get_or_init(|| Mutex::new(index));
-        Ok(())
+        let mut entries = crate::git::lock_with_deadline(&index.entries)?;
+        // A candidate read during the scan may have changed since. Keep writer
+        // additions as well, and let release verify every candidate on disk.
+        for (key, ids) in snapshot {
+            entries.entry(key).or_default().extend(ids);
+        }
+        index.ready.store(true, Ordering::Release);
+        Ok(true)
     }
 
     pub(crate) fn pending_import_ids(
@@ -109,11 +136,16 @@ impl StateRoot {
         repository: &str,
         transfer: &str,
     ) -> Result<Option<Vec<String>>> {
-        let Some(index) = self.inner.pending_imports.get() else {
+        let Some(index) = self
+            .inner
+            .pending_imports
+            .get()
+            .filter(|index| index.ready.load(Ordering::Acquire))
+        else {
             return Ok(None);
         };
         let key = (repository.into(), transfer.into());
-        let index = crate::git::lock_with_deadline(index)?;
+        let index = crate::git::lock_with_deadline(&index.entries)?;
         Ok(Some(
             index.get(&key).into_iter().flatten().cloned().collect(),
         ))
@@ -228,7 +260,7 @@ impl StateRoot {
             .pending_imports
             .get()
             .filter(|_| previous != next)
-            .map(crate::git::lock_with_deadline)
+            .map(|index| crate::git::lock_with_deadline(&index.entries))
             .transpose()?;
         // An errored journal write may already have installed the new record. Add
         // its entry before the write and prune the old entry only after success.

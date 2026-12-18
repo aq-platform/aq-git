@@ -46,11 +46,11 @@ fn local_creator(record: &RetentionRecord, creation: &OperationRecord) -> bool {
 }
 
 impl RepositoryService {
-    /// Prepare the pending-import lookup before accepting long-running service traffic.
+    /// Prepare the pending-import lookup for the long-running service.
     /// The journal remains authoritative and the lookup is rebuilt after restart.
-    pub fn index_pending_imports(&self) -> Result<()> {
+    pub fn index_pending_imports(&self, stop_requested: impl FnMut() -> bool) -> Result<bool> {
         self.root
-            .index_pending_imports(|| self.record_ids("operations"))
+            .index_pending_imports(|| self.record_ids("operations"), stop_requested)
     }
 
     pub(crate) fn pin(&self, pin: Pin<'_>) -> Result<()> {

@@ -1,6 +1,7 @@
 use super::socket::{Admission, serve_connection};
 use super::*;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const RUNTIME_DIR: &str = "/run/aq-git";
 
@@ -19,12 +20,6 @@ pub(super) fn run_server(
         args.git_lfs_executable,
         args.credential_profiles,
     )?;
-    if let Err(error) = service.index_pending_imports() {
-        eprintln!(
-            "{}",
-            json!({"event":"pending_import_index_failed","error_code":error.code})
-        );
-    }
     let service = Arc::new(service);
     let runtime_dir = std::path::Path::new(RUNTIME_DIR);
     let git_http = args
@@ -34,7 +29,12 @@ pub(super) fn run_server(
         .transpose()?;
     let sweeper = start_temp_pack_sweeper(service.clone())?;
     let health = crate::health::HealthMonitor::start(service.clone())?;
-    let served = runtime.block_on(serve(socket, service, runtime_dir));
+    let served = runtime.block_on(serve(
+        socket,
+        service,
+        runtime_dir,
+        warm_pending_import_index,
+    ));
     health.stop();
     sweeper.stop();
     if let Some((server, path, identity)) = git_http {
@@ -42,6 +42,21 @@ pub(super) fn run_server(
     }
     served?;
     Ok(0)
+}
+
+fn warm_pending_import_index(service: Arc<RepositoryService>, stop: Arc<AtomicBool>) {
+    let start = std::time::Instant::now();
+    match service.index_pending_imports(|| stop.load(Ordering::Relaxed)) {
+        Ok(true) => eprintln!(
+            "{}",
+            json!({"event":"pending_import_index_ready","elapsed_ms":start.elapsed().as_millis()})
+        ),
+        Err(error) => eprintln!(
+            "{}",
+            json!({"event":"pending_import_index_failed","error_code":error.code})
+        ),
+        Ok(false) => {}
+    }
 }
 /// Removes stale pool temporary packs on start and then every configured
 /// interval, reporting each sweep as one JSON line in the service log (stderr).
@@ -95,6 +110,7 @@ async fn serve(
     path: &std::path::Path,
     service: Arc<RepositoryService>,
     runtime_dir: &std::path::Path,
+    warm_index: impl FnOnce(Arc<RepositoryService>, Arc<AtomicBool>) + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = absolute_path(path)?;
     let path = path.as_path();
@@ -102,6 +118,12 @@ async fn serve(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = bind_service_socket(path, &service, runtime_dir).await?;
     let bound_metadata = std::fs::symlink_metadata(path)?;
+    let stop_index = Arc::new(AtomicBool::new(false));
+    let index_task = {
+        let service = service.clone();
+        let stop = stop_index.clone();
+        tokio::task::spawn_blocking(move || warm_index(service, stop))
+    };
     let connections = Arc::new(tokio::sync::Semaphore::new(64));
     let admission = Admission::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -127,8 +149,15 @@ async fn serve(
         }
     }
     drop(listener);
+    stop_index.store(true, Ordering::Relaxed);
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    if index_task.await.is_err() {
+        eprintln!(
+            "{}",
+            json!({"event":"pending_import_index_failed","error_code":"index_worker_failed"})
+        );
+    }
     let current = std::fs::symlink_metadata(path)?;
     if identity(&current) != identity(&bound_metadata) {
         return Err("Bound socket path was replaced; refusing to remove replacement".into());
@@ -283,6 +312,38 @@ mod tests {
     use super::*;
     use std::path::Path;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn capabilities_respond_while_pending_import_index_is_building() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("service.sock");
+        let state = temp.path().join("state");
+        let service = Arc::new(RepositoryService::open(&state).unwrap());
+        let (index_started, started) = tokio::sync::oneshot::channel();
+        let (resume_index, resume) = tokio::sync::oneshot::channel();
+        let server = serve(&path, service, temp.path(), move |_, _| {
+            index_started.send(()).unwrap();
+            let _ = resume.blocking_recv();
+        });
+        tokio::pin!(server);
+        let probe = async {
+            started.await.unwrap();
+            let request = decode_request(br#"{"protocol_version":1,"request_id":"ready","operation":"capabilities","params":{}}"#).unwrap();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                client(path.clone(), &request),
+            )
+            .await
+            .expect("capabilities needs to respond within the caller deadline")
+            .unwrap();
+            assert!(response.ok);
+            resume_index.send(()).unwrap();
+        };
+        tokio::select! {
+            () = probe => {}
+            result = &mut server => panic!("service exited before the readiness probe: {result:?}"),
+        }
+    }
 
     async fn assert_serves(
         listener: tokio::net::UnixListener,

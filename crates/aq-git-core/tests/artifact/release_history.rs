@@ -35,7 +35,7 @@ fn transfer_release_with_large_operation_history() {
     }
 
     let start = Instant::now();
-    f.receiver.index_pending_imports().unwrap();
+    assert!(f.receiver.index_pending_imports(|| false).unwrap());
     eprintln!(
         "history={count} startup_index_ms={:.2}",
         start.elapsed().as_secs_f64() * 1000.0

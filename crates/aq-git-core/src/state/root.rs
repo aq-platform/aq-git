@@ -1,4 +1,4 @@
-use super::journal::PendingImports;
+use super::journal::PendingImportIndex;
 use crate::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -26,7 +26,7 @@ pub(crate) struct Inner {
     pub _lock: File,
     pub directory: File,
     pub mutex: Mutex<()>,
-    pub pending_imports: OnceLock<Mutex<PendingImports>>,
+    pub pending_imports: OnceLock<PendingImportIndex>,
     pub fault: Mutex<Option<(usize, WriteFault)>>,
     pub owner_pid: u32,
     pub unlock_on_drop: AtomicBool,

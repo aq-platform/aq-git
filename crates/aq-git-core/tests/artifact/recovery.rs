@@ -190,7 +190,7 @@ fn malformed_or_missing_pool_state_is_not_silently_rehydrated() {
 #[test]
 fn indexed_transfer_release_cancels_only_matching_pending_imports() {
     let f = Fixture::new();
-    f.receiver.index_pending_imports().unwrap();
+    assert!(f.receiver.index_pending_imports(|| false).unwrap());
     let export = f.export(json!([]), false);
     let (handle, _) = f.stage(&export);
     let transfer = export["artifact_handle"].as_str().unwrap();
@@ -305,6 +305,45 @@ fn indexed_transfer_release_cancels_only_matching_pending_imports() {
         f.receiver.execute(f.import(&handle)).error.unwrap().code,
         "idempotency_conflict"
     );
+    assert_transfer_ref(&f, transfer, false);
+}
+
+#[test]
+fn pending_import_recorded_during_index_scan_is_cancelled() {
+    let f = Fixture::new();
+    let export = f.export(json!([]), false);
+    let (handle, _) = f.stage(&export);
+    let transfer = export["artifact_handle"].as_str().unwrap();
+    let import = f.import(&handle);
+    let import_id = import.operation_id.as_deref().unwrap();
+
+    std::thread::scope(|scope| {
+        let (index_started, started) = std::sync::mpsc::channel();
+        let (resume_index, resume) = std::sync::mpsc::channel();
+        let receiver = &f.receiver;
+        let worker = scope.spawn(move || {
+            let mut index_started = Some(index_started);
+            receiver.index_pending_imports(|| {
+                if let Some(index_started) = index_started.take() {
+                    index_started.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+                false
+            })
+        });
+        started.recv().unwrap();
+        // The import isn't in the directory snapshot. It records its transfer
+        // during the scan and stops before writing its receipt.
+        assert_import_interrupted(&f, &import, transfer, import_id);
+        resume_index.send(()).unwrap();
+        assert!(worker.join().unwrap().unwrap());
+    });
+
+    let release = transfer_release(&f, transfer);
+    assert_eq!(run(&f.receiver, release)["state"], "released");
+    let retry = f.receiver.execute(import);
+    assert_eq!(retry.operation_state.as_deref(), Some("failed"));
+    assert_eq!(retry.error.unwrap().code, "retention_released");
     assert_transfer_ref(&f, transfer, false);
 }
 
@@ -453,6 +492,6 @@ fn reopen_with_index(mut f: Fixture) -> Fixture {
     let path = f.receiver.root.path().to_owned();
     drop(f.receiver);
     f.receiver = crate::service_fixture::open(path).unwrap();
-    f.receiver.index_pending_imports().unwrap();
+    assert!(f.receiver.index_pending_imports(|| false).unwrap());
     f
 }
