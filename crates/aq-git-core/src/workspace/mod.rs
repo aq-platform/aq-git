@@ -126,7 +126,10 @@ impl RepositoryService {
         let expected_path = self.root.path().join("workspaces").join(workspace);
         let consistent = if allocated && record.path == expected_path {
             record.lifecycle == "retired"
-                || record.binding_generation == self.repositories.binding(repo)?.binding_generation
+                || self.repositories.resource_generation_compatible(
+                    &self.repositories.binding(repo)?,
+                    record.binding_generation,
+                )?
         } else {
             false
         };

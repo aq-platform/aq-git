@@ -89,11 +89,13 @@ impl RepositoryService {
         if r.operation == "doctor" {
             return self.doctor(r);
         }
+        if r.operation == "retention.release" {
+            return self.release_retention(r);
+        }
         let binding = self.repositories.checked_binding(r)?;
         let repo = &binding.repository_id;
         match r.operation.as_str() {
             "retention.inspect" => self.inspect_retention(r, repo),
-            "retention.release" => self.release_retention(r, &binding),
             "repo.cache-evict" => self.evict_pool(r, &binding),
             "maintenance" => self.maintain_pool(r, repo),
             _ => Err(Error::new(
@@ -191,11 +193,12 @@ impl RepositoryService {
         }
         Ok(json!({"handles":rows,"next_after":next}))
     }
-    fn release_retention(
-        &self,
-        r: &Request,
-        binding: &crate::repository::Binding,
-    ) -> Result<Value> {
+    fn release_retention(&self, r: &Request) -> Result<Value> {
+        let repo = r
+            .repository_id
+            .as_deref()
+            .ok_or_else(|| Error::new("invalid_request", "repository_id required"))?;
+        let binding = self.repositories.binding(repo)?;
         let repo = &binding.repository_id;
         let p: Release = serde_json::from_value(r.params.clone())?;
         operations::id(&p.handle_id)?;
@@ -207,8 +210,24 @@ impl RepositoryService {
             .root
             .retention(&p.handle_id)?
             .ok_or_else(|| Error::new("retention_not_found", "handle not found"))?;
+        let operation = operations::opid(r)?;
+        if let Some(expected) = r.expected_binding_generation
+            && let Err(error) = binding.check_expected_generation(Some(expected))
+        {
+            // An accepted release may already own the handle when an add-only
+            // binding transition intervenes. Let its exact replay finish.
+            if record.release_operation.as_deref() != Some(operation)
+                || !self
+                    .repositories
+                    .resource_generation_compatible(&binding, expected)?
+            {
+                return Err(error);
+            }
+        }
         let same_binding = record.repository_id == *repo
-            && record.binding_generation == binding.binding_generation;
+            && self
+                .repositories
+                .resource_generation_compatible(&binding, record.binding_generation)?;
         if !same_binding || record.refs != expected_refs {
             return Err(Error::new(
                 "retention_conflict",
@@ -220,7 +239,7 @@ impl RepositoryService {
             operations::HandleRelease {
                 handle: &p.handle_id,
                 generation: p.expected_generation,
-                operation: operations::opid(r)?,
+                operation,
                 reason: &p.reason,
             },
         )?)?)
