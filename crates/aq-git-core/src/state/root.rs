@@ -1,3 +1,4 @@
+use super::journal::PendingImportIndex;
 use crate::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -6,7 +7,7 @@ use std::{
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -25,6 +26,7 @@ pub(crate) struct Inner {
     pub _lock: File,
     pub directory: File,
     pub mutex: Mutex<()>,
+    pub pending_imports: OnceLock<PendingImportIndex>,
     pub fault: Mutex<Option<(usize, WriteFault)>>,
     pub owner_pid: u32,
     pub unlock_on_drop: AtomicBool,
@@ -101,6 +103,7 @@ impl StateRoot {
                 directory,
                 _lock: lock,
                 mutex: Mutex::new(()),
+                pending_imports: OnceLock::new(),
                 fault: Mutex::new(None),
                 owner_pid: std::process::id(),
                 unlock_on_drop: AtomicBool::new(true),
