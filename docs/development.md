@@ -77,7 +77,7 @@ The probe reads `ElectricJack/moss-and-spade-business-logic` at `f0acf853fcf2b85
 
 ### M8 source exchange qualification
 
-Run the [fixture](../scripts/check-m8-source-exchange) against a packaged executable and pass the full source commit from its verified build record. Use the same fixture with each binary when qualifying a pin change. Correctness CI runs it on the packaged executable and retains `m8-source-exchange.jsonl` with its path, SHA-256 and source revision.
+Run the [fixture](../scripts/check-m8-source-exchange) against a packaged executable and pass the full source commit from its verified build record. Use the same fixture with each binary when qualifying a pin change. Correctness CI runs it in the [Bookworm release runtime](operations.md#local-release-manifests-and-upgrades) and retains `m8-source-exchange.jsonl` with the packaged executable's path, SHA-256 and source revision.
 
 ```sh
 scripts/check-m8-source-exchange --binary /path/to/aq-git \

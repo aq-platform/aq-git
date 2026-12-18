@@ -87,17 +87,45 @@ The manifest records the executable's SHA-256/size, workspace version, selected 
 
 Every generated manifest is `development_not_certified`. Hashing an existing binary and the current source independently does not prove that binary was built from that snapshot; `binary_source_binding.status` remains `not_attested`. Keep build logs, exact toolchain/configuration, test evidence and source snapshot with any candidate installation. The script does not build, package, publish, sign, install, or certify an artifact. Put output outside the source tree or in an ignored directory to avoid a self-referential source hash. Source inventory hashes and executable hashes can be compared between local copies; preserve the full manifest with the candidate binary.
 
-For consumable commit-addressed release inputs (used on protected `main` in CI and by downstream image builds), use [`scripts/release-bundle`](../scripts/release-bundle) rather than a hash-only development manifest:
+CI builds the Linux x86-64 release bundle in the pinned Rust 1.96.1 Bookworm image. A separate Debian 12 Bookworm runtime hosts verification, using glibc 2.36 and the Git 2.56.0 and Git LFS 3.6.1 clients installed from checksum-verified inputs. Run the following commands from a clean checkout of the exact revision on an x86-64 Docker host.
 
-```sh
-scripts/release-bundle build --source-dir "$PWD" --output-dir /tmp/aq-git-bundle \
-  --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs \
-  --target x86_64-unknown-linux-gnu --target-dir /tmp/aq-git-release-target --require-pinned-clients
-scripts/release-bundle verify --bundle-dir /tmp/aq-git-bundle --expected-commit <40-HEX-COMMIT> \
-  --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs --probe-binary
+```bash
+set -euo pipefail
+commit="$(git rev-parse HEAD)"
+bundle_dir="$(mktemp -d)"
+for stage in builder runtime; do
+  docker build --platform linux/amd64 --target "$stage" --tag "aq-git-release-$stage" \
+    --file .github/release-bookworm.Dockerfile .github/actions/setup-git-clients
+done
+docker run --rm --user "$(id -u):$(id -g)" --env CARGO_HOME=/tmp/aq-cargo \
+  --mount "type=bind,src=$PWD,dst=/source,readonly" \
+  --mount "type=bind,src=$bundle_dir,dst=/release" \
+  aq-git-release-builder python3 /source/scripts/release-bundle build \
+  --source-dir /source --output-dir /release --expected-commit "$commit" \
+  --target x86_64-unknown-linux-gnu --require-pinned-clients \
+  --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs
+(cd "$bundle_dir" && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
+
+run_bookworm() {
+  docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,mode=1777,size=12g \
+    --user "$(id -u):$(id -g)" \
+    --mount "type=bind,src=$PWD,dst=/source,readonly" \
+    --mount "type=bind,src=$bundle_dir,dst=/release,readonly" \
+    aq-git-release-runtime python3 "$@"
+}
+run_bookworm /source/scripts/release-bundle verify --bundle-dir /release \
+  --expected-commit "$commit" --require-bookworm --run-live-scenarios \
+  --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs
+run_bookworm /source/scripts/check-m8-source-exchange \
+  --binary "/release/aq-git-${commit}-linux-x86_64" --revision "$commit" \
+  --git /usr/local/bin/git --git-lfs /usr/local/bin/git-lfs
 ```
 
 `scripts/release-bundle build` clones a clean detached checkout of `HEAD`, produces the deterministic `aq-git-<commit>-source.tar.gz` (`git archive | gzip -n`), builds the locked Linux executable with `CARGO_INCREMENTAL=0`, records pre/post-build clean source inventory hashes and `Cargo.lock` inventory alongside `scripts/release-manifest --require-clean`, validates exact protocol examples and live CLI capabilities/scenarios, and writes `SHA256SUMS`, per-asset `.sha256` sidecars, `aq-git-<commit>-capabilities.json`, `aq-git-<commit>-build-record.json`, and sanitized `verification-summary.json`. `scripts/release-bundle verify` rejects moving tags, hash-only manifests, missing capabilities, stale or mismatched files, and corrupt archives.
+
+The runtime launches the checked, read-only bundle executable directly with Bookworm's dynamic loader. The ordinary Git, gitlink, LFS and combined checkout scenarios and the M8 source exchange all exercise that packaged file. CI keeps `image-verification.json` (revision, binary checksum, runtime, client probe and scenario results) and `m8-source-exchange.jsonl` in `aq-git-verification-<commit>`. The workflow runs the Ubuntu correctness suite and the Bookworm release checks on pull requests. Publication of `aq-git-release-<commit>` requires both jobs to pass on a push to protected `main`.
+
+Run `python3 -m unittest discover -s scripts -p 'test_release_bundle.py'` for local verifier tests, including rejection of substituted bytes and a binary requiring an unavailable glibc symbol version. The hosted workflow supplies evidence for the pinned build and packaged runtime fixtures.
 
 For replacement or rollback, first stop new caller admission, drain or explicitly classify active operations, terminate/reap owned Git/helper descendants, and stop the service owner before replacing its executable. Preserve any active-incarnation fence and unresolved publication evidence. Take a consistent backup of bindings, journals, retention records/refs, retained objects, workspaces and required artifacts before changing versions. Inspect the candidate's format support and capability/behavior probes against an isolated restored copy before reopening writes. Unknown future state formats must refuse startup; a lower version number is never permission to migrate or delete records.
 

@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts/release-bundle"
@@ -193,7 +194,7 @@ class ReleaseBundleTests(unittest.TestCase):
             "Cargo.lock",
             "rust-toolchain.toml",
             ".gitignore",
-            ".github/actions/setup-git-clients/action.yml",
+            ".github/actions/setup-git-clients/install.sh",
             "scripts/release-manifest",
             "scripts/release-bundle",
         ):
@@ -391,6 +392,71 @@ class ReleaseBundleTests(unittest.TestCase):
         code, _, stderr = self.run_cli(*args, "--git-lfs-executable", str(self.fake_lfs))
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(stderr)["error"], "scenario_failed")
+
+    def test_bookworm_verification_requires_live_scenarios_and_baseline(self):
+        bundle_dir, _ = self.build_valid_bundle()
+        args = (
+            "verify", "--bundle-dir", str(bundle_dir), "--expected-commit", self.commit,
+            "--allow-test-provenance", "--git-executable", str(self.git),
+            "--git-lfs-executable", str(self.fake_lfs), "--require-bookworm",
+        )
+        code, _, stderr = self.run_cli(*args)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stderr)["error"], "invalid_arguments")
+
+        with mock.patch.object(release_bundle, "freedesktop_os_release", return_value={"ID": "ubuntu"}):
+            code, _, stderr = self.run_cli(*args, "--run-live-scenarios")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stderr)["error"], "runtime_mismatch")
+
+        with (
+            mock.patch.object(release_bundle, "freedesktop_os_release",
+                              return_value={"ID": "debian", "VERSION_CODENAME": "bookworm"}),
+            mock.patch.object(release_bundle.os, "confstr", return_value="glibc 2.36"),
+            mock.patch.object(release_bundle, "run_live_scenarios", return_value={}) as scenarios,
+        ):
+            code, stdout, stderr = self.run_cli(*args, "--run-live-scenarios")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["runtime"],
+                         {"distribution": "debian", "codename": "bookworm", "libc": "glibc 2.36"})
+        self.assertEqual(scenarios.call_args.args[0],
+                         bundle_dir / f"aq-git-{self.commit}-linux-x86_64")
+
+    def test_live_verification_rejects_substitution_and_loader_incompatibility(self):
+        native = Path("/usr/bin/true").read_bytes()
+        if not native.startswith(b"\x7fELF") or b"GLIBC_2.34\0" not in native:
+            self.skipTest("requires a native GNU coreutils true linked with glibc 2.34 or newer")
+        bundle_dir, _ = self.build_valid_bundle()
+        names = release_bundle.bundle_filenames(self.commit, "linux-x86_64")
+        binary = bundle_dir / names["binary"]
+        args = (
+            "verify", "--bundle-dir", str(bundle_dir), "--expected-commit", self.commit,
+            "--allow-test-provenance", "--git-executable", str(self.git),
+            "--git-lfs-executable", str(self.fake_lfs),
+        )
+
+        binary.write_bytes(native)
+        code, _, stderr = self.run_cli(*args, "--run-live-scenarios")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stderr)["error"], "checksum_mismatch")
+
+        # Keep all hashes coherent so only execution can catch the unsupported symbol version.
+        binary.write_bytes(native.replace(b"GLIBC_2.34\0", b"GLIBC_9.99\0"))
+        digest = release_bundle.sha256_file(binary)
+        update_bundle_json(bundle_dir, self.commit, names["capabilities"],
+                           lambda data: data.__setitem__("binary_sha256", digest))
+        update_bundle_json(bundle_dir, self.commit, names["build_record"],
+                           lambda data: (
+                               data["binary"].__setitem__("sha256", digest),
+                               data["development_manifest"]["binary"].__setitem__("sha256", digest),
+                           ))
+        code, _, stderr = self.run_cli(*args)
+        self.assertEqual(code, 0, stderr)
+        code, _, stderr = self.run_cli(*args, "--run-live-scenarios")
+        self.assertEqual(code, 1)
+        error = json.loads(stderr)
+        self.assertEqual(error["error"], "cli_identity_failed")
+        self.assertIn("GLIBC_9.99' not found", error["message"])
 
     def test_hash_only_development_manifest_rejected_by_verify(self):
         bundle_dir, _ = self.build_valid_bundle()
