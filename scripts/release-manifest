@@ -210,12 +210,15 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/release/aq-git"))
     parser.add_argument("--source-dir", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--git-executable", type=Path, default=Path("/usr/bin/git"))
+    parser.add_argument("--git-lfs-executable", type=Path, help="Optional absolute path to official git-lfs executable")
     parser.add_argument("--output", type=Path, help="Write atomically; inside the repository this must be an ignored path")
     parser.add_argument("--require-clean", action="store_true", help="Refuse dirty or unversioned source; still does not certify the release")
     arguments = parser.parse_args()
     root = arguments.source_dir.resolve(strict=True)
     if not arguments.git_executable.is_absolute():
         fail("--git-executable must be absolute")
+    if arguments.git_lfs_executable is not None and not arguments.git_lfs_executable.is_absolute():
+        fail("--git-lfs-executable must be absolute")
     top = git(["rev-parse", "--show-toplevel"], root, arguments.git_executable)
     if Path(os.fsdecode(top).strip()).resolve() != root:
         fail("--source-dir must be the Git working-tree root")
@@ -234,6 +237,18 @@ def main():
     package_version = toml_string(root / "Cargo.toml", "version", "workspace version")
     toolchain = toml_string(root / "rust-toolchain.toml", "channel", "selected Rust toolchain")
     git_version = command([str(arguments.git_executable), "--version"], root).decode("utf-8").strip()
+    requirements = {
+        "rust_toolchain_selected": toolchain,
+        "rust_minimum": "1.96", "git_minimum": "2.43",
+        "git_observed": git_version, "git_behavior_probes_required": True,
+        "platforms": ["Linux", "Linux containers", "WSL2 Linux filesystem"],
+        "state_filesystem": "local filesystem with advisory locks, atomic rename, file/directory fsync",
+        "unsupported": ["native Windows", "native macOS", "NFS state", "SMB state"],
+    }
+    if arguments.git_lfs_executable is not None:
+        git_lfs_version = command([str(arguments.git_lfs_executable), "version"], root).decode("utf-8").strip()
+        requirements["git_lfs_minimum"] = "3.6.1"
+        requirements["git_lfs_observed"] = git_lfs_version
     manifest = {
         "release_manifest_version": 1,
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -246,12 +261,7 @@ def main():
                                   "reason": "Existing binary and current source are hashed independently; this script does not build or establish build provenance"},
         "versions": {"protocol": 1, "state_format": 1, "artifact_format": 1,
                      "merge_profile": "git-ort-v1", "merge_semantics": 1},
-        "requirements": {"rust_toolchain_selected": toolchain,
-                         "rust_minimum": "1.96", "git_minimum": "2.43",
-                         "git_observed": git_version, "git_behavior_probes_required": True,
-                         "platforms": ["Linux", "Linux containers", "WSL2 Linux filesystem"],
-                         "state_filesystem": "local filesystem with advisory locks, atomic rename, file/directory fsync",
-                         "unsupported": ["native Windows", "native macOS", "NFS state", "SMB state"]},
+        "requirements": requirements,
         "acceptance": {"performance": "not_certified", "host_power_loss": "not_certified",
                        "hosted_transport": "not_certified", "deployed_aq_integration": "not_certified"},
     }

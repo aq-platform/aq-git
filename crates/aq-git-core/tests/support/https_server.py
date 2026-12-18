@@ -148,6 +148,8 @@ class Objects(QuietHandler):
             return
         if mode() == "upload-denied":
             event("upload_action_denied")
+            # Consume the upload first so the client reads the 403 instead of a broken pipe.
+            self.read_body()
             self.reply(403)
             return
         if mode() == "upload-interrupt":
