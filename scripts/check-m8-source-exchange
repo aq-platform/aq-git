@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Qualify an aq-git executable against disposable offline M8 repositories."""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import traceback
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+release = runpy.run_path(str(ROOT / "scripts/release-bundle"))
+peer = runpy.run_path(str(ROOT / "protocol/v1/examples/source-exchange/peer.py"))
+oid = peer["oid"]
+UnixHTTP = peer["UnixHTTP"]
+sha256 = release["sha256_bytes"]
+sha256_file = release["sha256_file"]
+author = release["_git_author_env"]()
+MODULES = '[submodule "shared"]\npath = deps/shared\nurl = ../child.git\n'
+
+
+def uid():
+    return str(uuid.uuid4())
+
+
+class Fixture:
+    def __init__(self, args, root):
+        self.args = args
+        self.central = root / "central"
+        self.worker = root / "worker"
+        self.http = root / "http.sock"
+        self.attempt = uid()
+        self.root = root
+
+    def git(self, repo, *args):
+        return release["git_cmd"](self.args.git, repo, list(args), extra_env=author)
+
+    def init(self, name):
+        repo = self.root / name
+        repo.mkdir()
+        self.git(repo, "init", "-b", "main")
+        return repo
+
+    def commit(self, repo, message):
+        self.git(repo, "commit", "-m", message)
+        return self.git(repo, "rev-parse", "HEAD").decode().strip()
+
+    def call(self, state, repo, operation, params, *, generation=1, mutate=True, error=None):
+        _, response = release["invoke_aq_git_direct"](
+            self.args.binary, state, self.args.git, self.args.git_lfs, operation, params,
+            repository_id=repo, generation=generation, mutate=mutate,
+        )
+        if error is not None:
+            assert response["error"]["code"] == error, (operation, response)
+            return response["error"]
+        assert response["ok"], (operation, response)
+        return response["result"]
+
+    def register(self, identity, upstream, profile):
+        repo = uid()
+        self.call(self.central, repo, "repo.register", {
+            "identity": identity, "mode": "central", "feature_profile": profile,
+            "remote_url": str(upstream), "allow_file_transport": True,
+            "allowed_refs": ["refs/heads/main"],
+        }, generation=0)
+        self.call(self.worker, repo, "repo.register", {
+            "identity": identity, "mode": "worker", "feature_profile": profile,
+        }, generation=0)
+        return repo
+
+    def pool(self, state, repo):
+        return state / "repositories" / repo / "objects.git"
+
+    def lacks_child(self, state, repo, child):
+        result = subprocess.run(
+            [self.args.git, "-C", self.pool(state, repo), "cat-file", "-e", child],
+            env=release["clean_env"](), capture_output=True,
+        )
+        assert result.returncode == 1, result
+
+    def stage_bundle(self, state, repo, identity, upstream, base, source):
+        handle = uid()
+        reference = f"refs/aq-git/transfers/{handle}"
+        self.git(upstream, "update-ref", reference, source)
+        incoming = state / "artifacts" / "incoming" / handle
+        incoming.mkdir(parents=True)
+        bundle = incoming / "objects.bundle"
+        self.git(upstream, "bundle", "create", str(bundle), reference)
+        (incoming / "manifest.json").write_text(json.dumps({
+            "format_version": 1, "repository_id": repo, "repository_identity": identity,
+            "binding_generation": 1, "transfer_id": handle, "object_format": "sha1",
+            "base": oid(base), "source": oid(source), "prerequisites": [],
+            "bundle_size": bundle.stat().st_size, "bundle_sha256": sha256_file(bundle),
+            "producer_installation_id": uid(), "reference_only": False,
+        }), encoding="utf-8")
+        return handle
+
+    def export(self, repo, base, source, retention):
+        return self.call(self.central, repo, "artifact.export", {
+            "base": oid(base), "source": oid(source), "retention_handle": retention,
+        })["artifact_handle"]
+
+    def restore(self, repo, artifact, extra_lfs=None):
+        release["_stage_artifact"](self.central, self.worker, artifact, extra_lfs)
+        return self.call(self.worker, repo, "artifact.import", {"artifact_handle": artifact})
+
+    def parent(self, child, *, raw=False):
+        parent = self.init("parent")
+        (parent / ".gitmodules").write_text(MODULES, encoding="utf-8")
+        (parent / (os.fsdecode(b"ordinary-\xff") if raw else "ordinary")).write_bytes(b"parent\n")
+        self.git(parent, "add", ".")
+        self.git(parent, "update-index", "--add", "--cacheinfo", f"160000,{child},deps/shared")
+        return parent, self.commit(parent, "parent pins A")
+
+    def child(self):
+        child = self.init("child")
+        (child / "file.txt").write_bytes(b"child-A\n")
+        self.git(child, "add", ".")
+        return child, self.commit(child, "child A")
+
+    @contextmanager
+    def serve(self):
+        rpc = self.root / "rpc.sock"
+        with subprocess.Popen([
+            self.args.binary, "--state-dir", self.central, "--git-executable", self.args.git,
+            "--git-lfs-executable", self.args.git_lfs, "--listen", rpc,
+            "--git-http-socket", self.http, "serve",
+        ], env=release["clean_env"](), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                            sock.connect(str(self.http))
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if proc.poll() is not None:
+                            raise RuntimeError(proc.stderr.read().decode())
+                        assert time.monotonic() < deadline, "private HTTP socket did not start"
+                        time.sleep(0.01)
+                yield
+            finally:
+                proc.terminate()
+                proc.wait()
+
+    def http_call(self, repo, base, route, body, *, op=None, extra=None, status=200):
+        headers = {
+            "AQ-Repository": repo, "AQ-Base": base, "AQ-Attempt": self.attempt,
+            "AQ-Binding-Generation": "1", "AQ-Task-Ref": "refs/heads/aq/m8-fixture",
+            "AQ-Try-Ref": f"refs/heads/aq-try/{self.attempt}",
+            "AQ-Max-Push-Bytes": "10000000", "AQ-Operation": op or uid(),
+            "Content-Type": "application/json",
+        }
+        headers.update(extra or {})
+        method = "PUT" if route.startswith("objects/") else "POST"
+        conn = UnixHTTP(str(self.http))
+        try:
+            conn.request(method, f"/{repo}/aq-lfs/{route}",
+                         body if isinstance(body, bytes) else json.dumps(body), headers)
+            with conn.getresponse() as response:
+                data = response.read()
+                assert response.status == status, (route, response.status, data[:1000])
+                return data, response.headers
+        finally:
+            conn.close()
+
+    def metadata(self, repo, base, route, commit, handle, *, extra=None, status=200):
+        body = {"commit": oid(commit), "retention_handle": handle}
+        scope = {"AQ-Source-Commit": commit, "AQ-Source-Retention-Handle": handle}
+        scope.update(extra or {})
+        data, headers = self.http_call(repo, base, route, body, extra=scope, status=status)
+        if status != 200:
+            return data
+        assert int(headers["Content-Length"]) == len(data)
+        assert headers["AQ-Manifest-SHA256"] == sha256(data)
+        assert headers["Cache-Control"] == "no-store"
+        result = json.loads(data)
+        assert result["attempt_id"] == self.attempt
+        assert result["repository_id"] == repo and result["binding_generation"] == 1
+        assert result["commit"] == oid(commit) and result["retention_handle"] == handle
+        return result, data
+
+
+def raw_byte_parent(f):
+    _, child_a = f.child()
+    parent, p = f.parent(child_a, raw=True)
+    f.git(parent, "fsck", "--full", "--strict")
+    repo = f.register("parent", parent, "no_attributes_v1")
+    retained = f.call(f.central, repo, "repo.retain_ref", {"ref": "refs/heads/main"})
+    f.lacks_child(f.central, repo, child_a)
+    manual = f.stage_bundle(f.worker, repo, "parent", parent, p, p)
+    failures = []
+    try:
+        accepted = f.call(f.worker, repo, "artifact.import", {"artifact_handle": manual})
+        assert accepted["source"] == oid(p)
+    except AssertionError as error:
+        failures.append(str(error))
+    try:
+        artifact = f.export(repo, p, p, retained["retention_handle"])
+        assert f.restore(repo, artifact)["source"] == oid(p)
+    except AssertionError as error:
+        failures.append(str(error))
+    assert not failures, failures
+    pool = f.pool(f.worker, repo)
+    assert f.git(pool, "ls-tree", "-rz", p) == f.git(parent, "ls-tree", "-rz", p)
+    f.lacks_child(f.worker, repo, child_a)
+    return {"parent": p, "child": child_a, "raw_path_hex": b"ordinary-\xff".hex()}
+
+
+def offline_exchange(f):
+    child, a = f.child()
+    child_repo = f.register("child", child, "no_attributes_v1")
+
+    def retain_child(commit):
+        return f.call(f.central, child_repo, "repo.retain_commit", {
+            "repository_identity": "child", "commit": oid(commit), "ref": "refs/heads/main",
+        })["retention_handle"]
+
+    handle_a = retain_child(a)
+    (child / "file.txt").write_bytes(b"child-B\n")
+    f.git(child, "add", ".")
+    b = f.commit(child, "child B")
+    handle_b = retain_child(b)
+    parent, base = f.parent(a)
+    (parent / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+    asset = bytes(range(256)) * 32
+    pointer, digest = release["_lfs_pointer"](asset, f.args.git_lfs)
+    asset_path = parent / "parent asset.bin"
+    asset_path.write_text(pointer, encoding="utf-8")
+    asset_path.chmod(0o755)
+    f.git(parent, "add", ".gitattributes", asset_path.name)
+    p = f.commit(parent, "parent LFS asset")
+    parent_repo = f.register("parent", parent, "lfs_v1")
+    handle = f.stage_bundle(f.central, parent_repo, "parent", parent, base, p)
+    candidate = {"artifact_handle": handle, "source": oid(p)}
+    op = uid()
+    with f.serve():
+        missing, _ = f.http_call(parent_repo, base, "candidate", candidate, op=op, status=409)
+        assert json.loads(missing)["error"]["details"]["missing"] == [
+            {"sha256": digest, "size": len(asset)},
+        ]
+        upload = {
+            "Content-Type": "application/octet-stream", "AQ-LFS-Source": p,
+            "AQ-LFS-Size": str(len(asset)),
+        }
+        route = f"objects/{digest}"
+        f.http_call(parent_repo, base, route, b"x" * len(asset), op=op, extra=upload, status=422)
+        f.http_call(parent_repo, base, route, asset, op=op, extra=upload)
+        accepted, _ = f.http_call(parent_repo, base, "candidate", candidate, op=op)
+        replay, _ = f.http_call(parent_repo, base, "candidate", candidate, op=op)
+        assert json.loads(replay)["result"] == json.loads(accepted)["result"]
+        f.http_call(parent_repo, base, "candidate", {**candidate, "source": oid(base)},
+                    op=op, status=409)
+    retained = json.loads(accepted)["result"]["retention_handle"]
+
+    f.git(parent, "update-index", "--cacheinfo", f"160000,{b},deps/shared")
+    moved = f.commit(parent, "unauthorized link change")
+    changed = f.stage_bundle(f.worker, parent_repo, "parent", parent, p, moved)
+    denied = f.call(f.worker, parent_repo, "artifact.import", {"artifact_handle": changed},
+                    error="gitlink_protected")
+    assert denied["details"]["path"] == "deps/shared", denied
+    (parent / ".gitmodules").write_text(MODULES + "update = custom-strategy\n", encoding="utf-8")
+    f.git(parent, "add", ".gitmodules")
+    unsafe = f.commit(parent, "unsafe declaration")
+    malformed = f.stage_bundle(f.worker, parent_repo, "parent", parent, unsafe, unsafe)
+    f.call(f.worker, parent_repo, "artifact.import", {"artifact_handle": malformed},
+           error="invalid_submodules")
+    for upstream in (child, parent):
+        shutil.rmtree(upstream)
+
+    f.lacks_child(f.central, parent_repo, a)
+    with f.serve():
+        metadata = {}
+        failures = []
+        for route in ("inspect", "lfs-manifest"):
+            try:
+                metadata[route] = f.metadata(parent_repo, base, route, p, retained)
+            except AssertionError as error:
+                failures.append(str(error))
+        assert not failures, failures
+        inspected, _ = metadata["inspect"]
+        manifest, raw = metadata["lfs-manifest"]
+        assert inspected["repository_identity"] == "parent"
+        links = inspected["submodules"]["entries"]
+        assert links == [{"path": "deps/shared", "name": "shared", "oid": oid(a),
+                          "declaration": {"path": "deps/shared", "url": "../child.git"}}]
+        pool = f.pool(f.central, parent_repo)
+
+        def object_at(path):
+            return oid(f.git(pool, "rev-parse", f"{p}:{path}").decode().strip())
+
+        assert inspected["submodules"]["gitmodules_blob"] == object_at(".gitmodules")
+        assert f.metadata(parent_repo, base, "lfs-manifest", p, retained)[1] == raw
+        inventory = inspected["lfs_inventory"]
+        assert manifest == {**inventory, "attempt_id": f.attempt, "repository_identity": "parent",
+                            "retention_handle": retained}
+        assert manifest["entries"] == [{
+            "path": {"encoding": "utf8", "value": "parent asset.bin"}, "mode": "100755",
+            "blob_oid": object_at("parent asset.bin"), "sha256": digest, "size": len(asset),
+        }]
+        assert manifest["objects"] == [{"sha256": digest, "size": len(asset)}]
+        assert manifest["totals"] == {"entries": 1, "unique_objects": 1, "unique_bytes": len(asset)}
+        assert manifest["tree"] == oid(f.git(pool, "rev-parse", f"{p}^{{tree}}").decode().strip())
+        canonical = {k: v for k, v in inventory.items() if k != "inventory_sha256"}
+        assert inventory["inventory_sha256"] == sha256(
+            json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        )
+
+        for route in ("inspect", "lfs-manifest"):
+            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Binding-Generation": "2"}, status=409)
+            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Attempt": uid()}, status=400)
+            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Source-Commit": base}, status=403)
+            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Source-Retention-Handle": ""}, status=403)
+            f.metadata(parent_repo, base, route, base, retained, status=403)
+            f.metadata(child_repo, a, route, a, retained, status=403)
+            f.metadata(child_repo, a, route, a, handle_b, status=403)
+
+        ordinary, _ = f.metadata(child_repo, a, "inspect", a, handle_a)
+        assert ordinary["submodules"] == {"entries": [], "gitmodules_blob": None}
+        empty, _ = f.metadata(child_repo, a, "lfs-manifest", a, handle_a)
+        assert empty["entries"] == empty["objects"] == []
+        assert empty["totals"] == {"entries": 0, "unique_objects": 0, "unique_bytes": 0}
+        read = {"commit": oid(p), "retention_handle": retained, "sha256": digest, "size": len(asset),
+                "inventory_sha256": inventory["inventory_sha256"]}
+        read_scope = {"AQ-Source-Commit": p, "AQ-Source-Retention-Handle": retained}
+        f.http_call(parent_repo, base, "read", read,
+                    extra={**read_scope, "AQ-Source-Commit": base}, status=403)
+        stored = pool / "lfs" / "objects" / digest[:2] / digest[2:4] / digest
+        stored.unlink()
+        f.http_call(parent_repo, base, "read", read, extra=read_scope, status=409)
+        stored.write_bytes(b"x" * len(asset))
+        f.http_call(parent_repo, base, "read", read, extra=read_scope, status=422)
+        stored.write_bytes(asset)
+        uploaded, headers = f.http_call(parent_repo, base, "read", read, extra=read_scope)
+        assert headers["AQ-LFS-SHA256"] == digest and uploaded == asset
+
+    artifact_a = f.export(child_repo, a, a, handle_a)
+    artifact_p = f.export(parent_repo, base, p, retained)
+    assert f.restore(child_repo, artifact_a)["source"] == oid(a)
+    assert f.restore(parent_repo, artifact_p, [(digest, uploaded)])["source"] == oid(p)
+    f.lacks_child(f.worker, parent_repo, a)
+    checked_out = f.call(f.worker, child_repo, "workspace.create", {"base": oid(a)})
+    restored = (Path(checked_out["path"]) / "file.txt").read_bytes()
+    assert restored == b"child-A\n"
+
+    retention = f.call(f.central, parent_repo, "retention.inspect", {"handle_id": retained}, mutate=False)
+    f.call(f.central, parent_repo, "retention.release", {
+        "handle_id": retained, "expected_generation": retention["generation"],
+        "refs": retention["refs"], "reason": "M8 fixture revocation",
+    })
+    with f.serve():
+        for route in ("inspect", "lfs-manifest"):
+            f.metadata(parent_repo, base, route, p, retained, status=403)
+
+    caps = f.call(f.central, parent_repo, "capabilities", {}, mutate=False)
+    assert caps["git"]["lfs"]["source_inventory"] == "retained_revision_v1"
+
+    return {"parent_base": base, "parent": p, "child_a": a, "child_b": b,
+            "child_a_file_sha256": sha256(restored), "parent_lfs_sha256": digest,
+            "manifest_sha256": sha256(raw)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=os.getenv("AQ_TEST_GIT_CANDIDATE"))
+    parser.add_argument("--git", type=Path, default=os.getenv("AQ_TEST_GIT_EXECUTABLE") or shutil.which("git"))
+    parser.add_argument("--git-lfs", type=Path, default=os.getenv("AQ_GIT_TEST_GIT_LFS") or shutil.which("git-lfs"))
+    parser.add_argument("--revision",
+                        help="full source commit from the build record, when available")
+    args = parser.parse_args()
+    for name in ("binary", "git", "git_lfs"):
+        path = getattr(args, name)
+        if path is None or not os.access(path, os.X_OK):
+            parser.error(f"{name} must name an executable")
+        setattr(args, name, path.resolve())
+    if args.revision is not None and (len(args.revision) != 40
+                                      or any(c not in "0123456789abcdef" for c in args.revision)):
+        parser.error("--revision requires a full SHA-1 commit")
+    print(json.dumps({"binary": str(args.binary), "binary_sha256": sha256_file(args.binary),
+                      "source_revision": args.revision,
+                      "git": str(args.git), "git_lfs": str(args.git_lfs)}, sort_keys=True), flush=True)
+    failed = False
+    for scenario in (raw_byte_parent, offline_exchange):
+        with tempfile.TemporaryDirectory(prefix="aq-m8-", dir="/tmp") as directory:
+            try:
+                result = scenario(Fixture(args, Path(directory)))
+                print(json.dumps({"scenario": scenario.__name__, "status": "passed", **result},
+                                 sort_keys=True), flush=True)
+            except Exception:
+                traceback.print_exc()
+                print(json.dumps({"scenario": scenario.__name__, "status": "failed"}), flush=True)
+                failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

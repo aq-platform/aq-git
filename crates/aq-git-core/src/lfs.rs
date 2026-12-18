@@ -4,6 +4,7 @@
 //! and the official Git LFS strict pointer parser. Never executes clean/smudge filters,
 //! hooks, repository-selected commands, global attributes, or `.lfsconfig` endpoint overrides.
 
+use crate::repository::DirectSubmodules;
 use crate::{Error, Result, operations::wire_oid};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -303,6 +304,11 @@ struct RegularEntry {
     path: Vec<u8>,
 }
 
+pub(crate) struct TreeInspection {
+    pub(crate) lfs: LfsInventory,
+    pub(crate) submodules: DirectSubmodules,
+}
+
 fn is_dotfile(path: &[u8], name: &[u8]) -> bool {
     path == name
         || (path.len() > name.len()
@@ -318,7 +324,7 @@ pub(crate) fn inspect_tree(
     runner: &crate::git::GitRunner,
     git_run: &mut impl FnMut(&[String], &[u8]) -> Result<Vec<u8>>,
     read_blob: &mut impl FnMut(&str, usize) -> Result<Vec<u8>>,
-) -> Result<LfsInventory> {
+) -> Result<TreeInspection> {
     let entries_raw = git_run(&["ls-tree".into(), "-rz".into(), commit.into()], &[])?;
     let mut seen_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut attribute_files = 0usize;
@@ -343,7 +349,9 @@ pub(crate) fn inspect_tree(
             ));
         }
         let entry_path = &entry[tab + 1..];
-        has_submodules |= *mode == "160000" || entry_path == b".gitmodules";
+        has_submodules |= *mode == "160000"
+            || entry_path == b".gitmodules"
+            || entry_path.starts_with(b".gitmodules/");
         validate_tree_path(entry_path)?;
         if !seen_paths.insert(entry_path.to_vec()) {
             return Err(Error::new("invalid_path", "Duplicate path in tree")
@@ -393,15 +401,20 @@ pub(crate) fn inspect_tree(
         }
     }
 
-    if allow_gitlinks && has_submodules {
-        crate::repository::direct_submodules(&mut |args| git_run(&args, &[]), commit)?;
-    }
+    let submodules = if allow_gitlinks && has_submodules {
+        crate::repository::direct_submodules(&mut |args| git_run(&args, &[]), commit)?
+    } else {
+        DirectSubmodules::default()
+    };
 
     if !has_lfs_filter || regular_entries.is_empty() {
-        return Ok(LfsInventory {
-            entries: Vec::new(),
-            objects: BTreeMap::new(),
-            unique_bytes: 0,
+        return Ok(TreeInspection {
+            submodules,
+            lfs: LfsInventory {
+                entries: Vec::new(),
+                objects: BTreeMap::new(),
+                unique_bytes: 0,
+            },
         });
     }
 
@@ -490,10 +503,13 @@ pub(crate) fn inspect_tree(
 
     entries.sort_by(|a, b| a.raw_path.cmp(&b.raw_path));
 
-    Ok(LfsInventory {
-        entries,
-        objects,
-        unique_bytes,
+    Ok(TreeInspection {
+        submodules,
+        lfs: LfsInventory {
+            entries,
+            objects,
+            unique_bytes,
+        },
     })
 }
 

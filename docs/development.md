@@ -74,3 +74,15 @@ scripts/lfs-github-probe --aq-git /path/to/aq-git \
 ```
 
 The probe reads `ElectricJack/moss-and-spade-business-logic` at `f0acf853fcf2b8592dfd77f6554822b7d4b2b693`. It independently compares the 131-byte Git pointer with the size and SHA-256 of the 150842-byte `design/moss-and-spade-logo.png` streamed from a fresh central store. Only `verified_real_download` records a verified GitHub transfer. Exit status 77 and an `external_wait_*` result indicate an unavailable approved grant. The workflow publishes the binary, reusable command, and sanitized JSON evidence as the build artifact.
+
+### M8 source exchange qualification
+
+Run the [fixture](../scripts/check-m8-source-exchange) against a packaged executable and pass the full source commit from its verified build record. Use the same fixture with each binary when qualifying a pin change. Correctness CI runs it on the packaged executable and retains `m8-source-exchange.jsonl` with its path, SHA-256 and source revision.
+
+```sh
+scripts/check-m8-source-exchange --binary /path/to/aq-git \
+  --git /usr/local/bin/git --git-lfs /usr/local/bin/git-lfs \
+  --revision "$pin"
+```
+
+The raw-path case exercises independently staged import and export followed by import. It checks that an unrelated raw-byte filename survives and the gitlink target is absent from both parent pools. The offline case starts with parent P pinning child A, advances child main to B, performs the LFS candidate exchange, removes both upstreams, and restarts the service. It checks the bound manifest and retained bytes, restores P and A independently, and compares the restored file with A. Its ordinary child repository exercises empty metadata under `no_attributes_v1`. The fixture also checks wrong grants, handles, revisions and generations, unsafe declarations and gitlink changes, missing and corrupt LFS content, replay, and release. The output includes full fixture commit OIDs and content digests.

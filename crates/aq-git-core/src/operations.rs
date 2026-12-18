@@ -198,7 +198,7 @@ impl RepositoryService {
         commit: &str,
         allow_lfs: bool,
         allow_gitlinks: bool,
-    ) -> Result<crate::lfs::LfsInventory> {
+    ) -> Result<crate::lfs::TreeInspection> {
         let mut git_run = |args: &[String], stdin: &[u8]| self.run_git_at(path, args, stdin);
         let mut read_blob = |oid: &str, limit: usize| -> Result<Vec<u8>> {
             let size = self.run_git_at(path, &["cat-file".into(), "-s".into(), oid.into()], &[])?;

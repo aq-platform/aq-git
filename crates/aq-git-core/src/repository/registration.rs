@@ -228,12 +228,18 @@ fn validate_initial_binding(b: &Binding) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct DirectSubmodules {
+    pub(crate) gitmodules_blob: Option<aq_git_protocol::ObjectId>,
+    pub(crate) entries: Vec<Value>,
+}
+
 /// Inspect only the selected parent's objects. URLs are inert metadata: this
 /// never opens a child repository, follows includes or invokes submodule update.
 pub(crate) fn direct_submodules(
     git: &mut dyn FnMut(Vec<String>) -> Result<Vec<u8>>,
     commit: &str,
-) -> Result<(Option<String>, Vec<Value>)> {
+) -> Result<DirectSubmodules> {
     let raw = git(vec![
         "ls-tree".into(),
         "-rzt".into(),
@@ -248,50 +254,45 @@ pub(crate) fn direct_submodules(
                 .position(|b| *b == b'\t')
                 .ok_or_else(|| submodule_error("", "malformed tree entry"))?,
         );
-        let path = std::str::from_utf8(&path[1..])
-            .map_err(|_| submodule_error("", "non-UTF-8 tree path"))?;
+        let path = &path[1..];
+        let display = || std::str::from_utf8(path).unwrap_or("");
         let fields = std::str::from_utf8(header)
-            .map_err(|_| submodule_error(path, "malformed tree header"))?
+            .map_err(|_| submodule_error(display(), "malformed tree header"))?
             .split(' ')
             .collect::<Vec<_>>();
         if fields.len() != 3 || fields[2].len() != 40 {
-            return Err(submodule_error(path, "malformed tree header"));
+            return Err(submodule_error(display(), "malformed tree header"));
         }
-        if tree
-            .insert(
-                path.to_owned(),
-                (fields[0].to_owned(), fields[2].to_owned()),
-            )
-            .is_some()
-        {
-            return Err(submodule_error(path, "duplicate tree destination"));
+        if tree.insert(path, (fields[0], fields[2])).is_some() {
+            return Err(submodule_error(display(), "duplicate tree destination"));
         }
     }
     let pins = tree
         .iter()
-        .filter(|(_, (mode, _))| mode == "160000")
-        .map(|(path, (_, oid))| (path.clone(), oid.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let metadata = tree.get(".gitmodules");
+        .filter(|(_, (mode, _))| *mode == "160000")
+        .map(|(&path, &(_, oid))| {
+            let path = std::str::from_utf8(path)
+                .map_err(|_| submodule_error("", "non-UTF-8 gitlink destination"))?;
+            Ok((path, oid))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let metadata = tree.get(b".gitmodules".as_slice());
     if metadata.is_none() && pins.is_empty() {
-        return Ok((None, vec![]));
+        return Ok(DirectSubmodules::default());
     }
-    let (mode, blob) = metadata.ok_or_else(|| {
+    let &(mode, blob) = metadata.ok_or_else(|| {
         submodule_error(
-            pins.keys()
-                .next()
-                .map(String::as_str)
-                .unwrap_or(".gitmodules"),
+            pins.keys().next().copied().unwrap_or(".gitmodules"),
             "missing committed .gitmodules",
         )
     })?;
-    if !matches!(mode.as_str(), "100644" | "100755") {
+    if !matches!(mode, "100644" | "100755") {
         return Err(submodule_error(
             ".gitmodules",
             "metadata is not a regular blob",
         ));
     }
-    let size = git(vec!["cat-file".into(), "-s".into(), blob.clone()])?;
+    let size = git(vec!["cat-file".into(), "-s".into(), blob.into()])?;
     if std::str::from_utf8(&size)
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -305,7 +306,7 @@ pub(crate) fn direct_submodules(
         "config".into(),
         "--no-includes".into(),
         "--blob".into(),
-        blob.clone(),
+        blob.into(),
         "--null".into(),
         "--list".into(),
     ])
@@ -333,12 +334,16 @@ pub(crate) fn direct_submodules(
             return Err(submodule_error(path, "duplicate declaration destination"));
         }
     }
-    let mut aliases = BTreeMap::<String, usize>::new();
+    let mut aliases = BTreeMap::<Vec<u8>, usize>::new();
     for path in tree.keys() {
         *aliases.entry(path.to_ascii_lowercase()).or_default() += 1;
     }
     let mut seen = std::collections::BTreeSet::<String>::new();
-    for path in destinations.keys().chain(pins.keys()) {
+    for path in destinations
+        .keys()
+        .map(String::as_str)
+        .chain(pins.keys().copied())
+    {
         validate_submodule_path(path)?;
         let alias = path.to_ascii_lowercase();
         if seen.iter().any(|p| {
@@ -348,7 +353,10 @@ pub(crate) fn direct_submodules(
             return Err(submodule_error(path, "overlapping destinations"));
         }
         seen.insert(alias.clone());
-        if aliases.get(&alias).is_some_and(|count| *count > 1) {
+        if aliases
+            .get(alias.as_bytes())
+            .is_some_and(|count| *count > 1)
+        {
             return Err(submodule_error(
                 path,
                 "destination aliases another tree path",
@@ -358,12 +366,15 @@ pub(crate) fn direct_submodules(
         for n in 1..components.len() {
             let ancestor = components[..n].join("/");
             if aliases
-                .get(&ancestor.to_ascii_lowercase())
+                .get(ancestor.to_ascii_lowercase().as_bytes())
                 .is_some_and(|count| *count > 1)
             {
                 return Err(submodule_error(path, "ancestor aliases another tree path"));
             }
-            if tree.get(&ancestor).is_none_or(|(mode, _)| mode != "040000") {
+            if tree
+                .get(ancestor.as_bytes())
+                .is_none_or(|(mode, _)| *mode != "040000")
+            {
                 return Err(submodule_error(
                     path,
                     "ancestor is missing or is not a tree (including symlinks)",
@@ -383,12 +394,18 @@ pub(crate) fn direct_submodules(
     let entries = pins
         .into_iter()
         .map(|(path, oid)| {
-            let (name, declaration) = &destinations[&path];
+            let (name, declaration) = &destinations[path];
             json!({"path":path,"oid":{"algorithm":"sha1","hex":oid},
             "name":name,"declaration":declaration})
         })
         .collect();
-    Ok((Some(blob.clone()), entries))
+    Ok(DirectSubmodules {
+        gitmodules_blob: Some(aq_git_protocol::ObjectId {
+            algorithm: "sha1".into(),
+            hex: blob.into(),
+        }),
+        entries,
+    })
 }
 
 fn submodule_error(path: &str, reason: &str) -> Error {

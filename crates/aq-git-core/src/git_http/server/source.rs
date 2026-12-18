@@ -3,6 +3,7 @@ use crate::{artifact::lfs::Upload, operations};
 use aq_git_protocol::{LFS_READ, ObjectId, Request};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub(super) struct Scope<'a> {
     pub(super) attempt: &'a str,
@@ -89,6 +90,37 @@ struct ReadGrant {
     size: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceRevision {
+    commit: ObjectId,
+    retention_handle: String,
+}
+
+fn source_denied() -> Error {
+    Error::new(
+        "lfs_scope_denied",
+        "Grant does not authorize this exact retained source revision",
+    )
+}
+
+fn check_read_grant(head: &Head, commit: &ObjectId, handle: &str, required: bool) -> Result<()> {
+    let commit = operations::oid(commit)?;
+    operations::id(handle)?;
+    match (
+        header(head, "aq-source-commit")?,
+        header(head, "aq-source-retention-handle")?,
+    ) {
+        (Some(granted_commit), Some(granted_handle))
+            if (commit, handle) == (granted_commit, granted_handle) =>
+        {
+            Ok(())
+        }
+        (None, None) if !required => Ok(()),
+        _ => Err(source_denied()),
+    }
+}
+
 impl Shared {
     pub(super) fn exchange_lfs(
         &self,
@@ -102,6 +134,9 @@ impl Shared {
             ("POST", ["candidate"]) => self.lfs_candidate(body, out, grant, &scope),
             ("PUT", ["objects", digest]) => self.lfs_upload(body, out, grant, &scope, digest),
             ("POST", ["read"]) => self.lfs_read(body, out, grant, &scope),
+            ("POST", [route @ ("inspect" | "lfs-manifest")]) => {
+                self.source_metadata(body, out, grant, &scope, *route == "inspect")
+            }
             _ => Err(HttpError::new(404, "unknown source exchange route")),
         }
     }
@@ -213,7 +248,9 @@ impl Shared {
         grant: &Grant,
         scope: &Scope<'_>,
     ) -> std::result::Result<(), HttpError> {
+        let head = body.head;
         let read: ReadGrant = read_json(body, out)?;
+        check_read_grant(head, &read.commit, &read.retention_handle, false)?;
         let request = scope.request(grant, LFS_READ, json!({
             "attempt_id":scope.attempt,"commit":read.commit,"inventory_sha256":read.inventory_sha256,
             "source":{"kind":"retention","retention_handle":read.retention_handle},
@@ -243,6 +280,88 @@ impl Shared {
         )?;
         // Any failure after the header leaves a short stream for the consumer to reject.
         let _ = std::io::copy(&mut (&mut file).take(read.size), out);
+        Ok(())
+    }
+
+    fn source_metadata(
+        &self,
+        body: RequestBody<'_>,
+        out: &mut Out,
+        grant: &Grant,
+        scope: &Scope<'_>,
+        inspect: bool,
+    ) -> std::result::Result<(), HttpError> {
+        let head = body.head;
+        let source: SourceRevision = read_json(body, out)?;
+        check_read_grant(head, &source.commit, &source.retention_handle, true)?;
+        let request = scope.request(grant, "lfs.inventory", json!({}));
+        let repo = &grant.repository;
+        let service = &self.service;
+        let lock = RepositoryService::lock(&service.mutation_locks, repo);
+        let mutation = crate::git::lock_with_deadline(&lock)?;
+        let lifecycle = service.repositories.repository_lifecycle(repo);
+        let lease = crate::git::read_with_deadline(&lifecycle)?;
+        let binding = self.check_source_binding(&request)?;
+        let retained = service
+            .active_handle(repo, &source.retention_handle)
+            .map_err(|error| match error.code.as_str() {
+                "retention_not_found" | "retention_released" => source_denied(),
+                _ => error,
+            })?;
+        let commit = &source.commit.hex;
+        if retained.binding_generation != binding.binding_generation
+            || !retained
+                .refs
+                .iter()
+                .any(|reference| &reference.oid == commit)
+        {
+            return Err(source_denied().into());
+        }
+        let heavy = service.repositories.heavy_budget.acquire()?;
+        let (tree_features, tree) = service
+            .repositories
+            .inspect_source_revision(&binding, commit)?;
+        drop(heavy);
+        drop(lease);
+        drop(mutation);
+        let manifest = tree_features
+            .lfs
+            .to_json(repo, binding.binding_generation, commit, &tree);
+        if manifest.to_string().len() > crate::lfs::LFS_INVENTORY_MAX_BYTES {
+            return Err(HttpError::new(413, "LFS inventory response exceeds limit"));
+        }
+        let mut result = if inspect {
+            json!({
+                "repository_id":repo,"binding_generation":scope.generation,
+                "commit":source.commit,"tree":operations::wire_oid(&tree),
+                "submodules":tree_features.submodules,"lfs_inventory":manifest
+            })
+        } else {
+            manifest
+        };
+        result["attempt_id"] = json!(scope.attempt);
+        result["repository_identity"] = json!(binding.identity);
+        result["retention_handle"] = json!(source.retention_handle);
+        let bytes = serde_json::to_vec(&result).map_err(Error::from)?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(HttpError::new(
+                413,
+                "Source metadata response exceeds limit",
+            ));
+        }
+        let digest = hex::encode(Sha256::digest(&bytes));
+        http::write_head(
+            out,
+            200,
+            &[
+                ("Content-Type", "application/json".into()),
+                ("Cache-Control", "no-store".into()),
+                ("Content-Length", bytes.len().to_string()),
+                ("AQ-Manifest-SHA256", digest),
+            ],
+        )?;
+        // Any failure after the header leaves a short body for the consumer to reject.
+        let _ = out.write_all(&bytes);
         Ok(())
     }
 

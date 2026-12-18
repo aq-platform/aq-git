@@ -42,7 +42,7 @@ impl From<crate::Error> for HttpError {
             "lfs_scope_denied" => 403,
             "repository_not_found" | "state_not_found" => 404,
             "limit_exceeded" => 413,
-            "lfs_object_corrupt" => 422,
+            "invalid_submodules" | "lfs_object_corrupt" => 422,
             "overloaded" => 503,
             "deadline_exceeded" | "git_timeout" => 504,
             "binding_conflict"

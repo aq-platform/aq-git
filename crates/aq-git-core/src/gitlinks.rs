@@ -432,11 +432,11 @@ impl RepositoryService {
         }
         let pool = self.repositories.pool_path(parent);
         let mut git = |args| self.git_at(&pool, args);
-        let (metadata, entries) = crate::repository::direct_submodules(&mut git, base)?;
-        if metadata.as_deref() != Some(update.modules_blob_oid.hex.as_str()) {
+        let submodules = crate::repository::direct_submodules(&mut git, base)?;
+        if submodules.gitmodules_blob.as_ref() != Some(&update.modules_blob_oid) {
             return Err(denied("metadata_mismatch"));
         }
-        let Some(entry) = entries.iter().find(|e| e["path"] == update.path) else {
+        let Some(entry) = submodules.entries.iter().find(|e| e["path"] == update.path) else {
             return Err(denied("path_not_declared"));
         };
         let actual = entry["oid"]["hex"].as_str().unwrap_or_default();
