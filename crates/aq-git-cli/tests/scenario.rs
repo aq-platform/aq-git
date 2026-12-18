@@ -976,3 +976,340 @@ fn lfs_official_client_publish_over_cli_and_socket() {
     service.stop();
     drop(server);
 }
+
+#[test]
+fn combined_parent_gitlink_and_child_lfs_checkout_scenario() {
+    use std::{fs, io::Read};
+    let temp = tempfile::tempdir().unwrap();
+
+    // Build disposable child project with an LFS-tracked asset at commit A, then advance main to B.
+    let child_src = temp.path().join("child-project");
+    fs::create_dir(&child_src).unwrap();
+    git(&child_src, &["init", "-b", "main"]);
+    fs::create_dir(child_src.join("design")).unwrap();
+    fs::write(
+        child_src.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let v1: Vec<u8> = (0_u8..=255).collect::<Vec<_>>().repeat(4096);
+    let mut v2 = v1.clone();
+    v2.extend_from_slice(b"revision 2");
+    let make_pointer = |bytes: &[u8]| -> (String, String) {
+        let tmp_asset = child_src.join(".git/asset-tmp");
+        fs::write(&tmp_asset, bytes).unwrap();
+        let sha_out = Command::new("sha256sum").arg(&tmp_asset).output().unwrap();
+        assert!(sha_out.status.success());
+        let digest = String::from_utf8(sha_out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        let ptr_out = Command::new(test_git::git_lfs_executable())
+            .env_clear()
+            .args(["pointer", "--file", tmp_asset.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(ptr_out.status.success());
+        let _ = fs::remove_file(&tmp_asset);
+        let text = String::from_utf8(ptr_out.stdout).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {}\n",
+                bytes.len()
+            )
+        );
+        (text, digest)
+    };
+    let (v1_ptr, v1_sha) = make_pointer(&v1);
+    let (v2_ptr, v2_sha) = make_pointer(&v2);
+    assert_ne!(v1_sha, v2_sha);
+    fs::write(child_src.join("design/brand logo.bin"), &v1_ptr).unwrap();
+    fs::write(child_src.join("child.txt"), "child-A\n").unwrap();
+    git(&child_src, &["add", "."]);
+    git(&child_src, &["commit", "-m", "child A with LFS asset"]);
+    let commit_a = git(&child_src, &["rev-parse", "HEAD"]);
+    let pointer_a_blob = git(&child_src, &["rev-parse", "HEAD:design/brand logo.bin"]);
+    fs::write(child_src.join("design/brand logo.bin"), &v2_ptr).unwrap();
+    fs::write(child_src.join("child.txt"), "child-B\n").unwrap();
+    git(&child_src, &["commit", "-am", "child B advances main"]);
+    let commit_b = git(&child_src, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+
+    // Build disposable parent project P pinning deps/shared to exact child commit A.
+    let parent_src = temp.path().join("parent-project");
+    fs::create_dir(&parent_src).unwrap();
+    git(&parent_src, &["init", "-b", "main"]);
+    fs::write(parent_src.join("README.md"), "parent-P\n").unwrap();
+    fs::write(
+        parent_src.join(".gitmodules"),
+        "[submodule \"shared\"]\npath=deps/shared\nurl=../child-project.git\n",
+    )
+    .unwrap();
+    git(&parent_src, &["add", "README.md", ".gitmodules"]);
+    git(
+        &parent_src,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{commit_a},deps/shared"),
+        ],
+    );
+    git(&parent_src, &["commit", "-m", "parent P pins child A"]);
+    let commit_p = git(&parent_src, &["rev-parse", "HEAD"]);
+
+    let mut central = Runtime::start_with_clients(
+        temp.path().join("central"),
+        temp.path().join("central.sock"),
+        None,
+        Some(test_git::git_lfs_executable()),
+    );
+    let mut worker = Runtime::start_with_clients(
+        temp.path().join("worker"),
+        temp.path().join("worker.sock"),
+        None,
+        Some(test_git::git_lfs_executable()),
+    );
+
+    // Verify capabilities and official Git LFS client probe before scenario execution.
+    let caps = exchange(
+        &central.socket,
+        &json!({"protocol_version":1,"request_id":"caps-combined","operation":"capabilities","params":{}}),
+    );
+    assert_eq!(caps["ok"], true, "{caps}");
+    assert_eq!(
+        caps["result"]["git"]["direct_submodules"],
+        "committed_declarations_v1"
+    );
+    assert_eq!(
+        caps["result"]["git"]["gitlink_protection"],
+        "authorized_pin_update_v1"
+    );
+    assert_eq!(
+        caps["result"]["git"]["historical_child_retention"],
+        "authorized_commit_v1"
+    );
+    assert_eq!(caps["result"]["git"]["lfs"]["push"], true);
+    assert_eq!(caps["result"]["git"]["lfs"]["read"], "verified_raw_v1");
+    let probe = exchange(
+        &central.socket,
+        &json!({"protocol_version":1,"request_id":"probe-combined","operation":"lfs.probe","params":{}}),
+    );
+    assert_eq!(probe["ok"], true, "{probe}");
+    assert_eq!(probe["result"]["strict_pointer"], true);
+
+    // Register independently authorized parent and child repositories.
+    let parent_repo = uuid::Uuid::new_v4().to_string();
+    let child_repo = uuid::Uuid::new_v4().to_string();
+    central.call(
+        &parent_repo,
+        "repo.register",
+        json!({
+            "identity":"parent-project","mode":"central","remote_url":parent_src,
+            "allow_file_transport":true,"allowed_refs":["refs/heads/main"],
+            "feature_profile":"no_attributes_v1"
+        }),
+    );
+    central.call(
+        &child_repo,
+        "repo.register",
+        json!({
+            "identity":"child-project","mode":"central","remote_url":child_src,
+            "allow_file_transport":true,"allowed_refs":["refs/heads/main"],
+            "feature_profile":"lfs_v1"
+        }),
+    );
+    worker.call(
+        &parent_repo,
+        "repo.register",
+        json!({"identity":"parent-project","mode":"worker","feature_profile":"no_attributes_v1"}),
+    );
+    worker.call(
+        &child_repo,
+        "repo.register",
+        json!({"identity":"child-project","mode":"worker","feature_profile":"lfs_v1"}),
+    );
+
+    // Retain parent P and discover its exact direct gitlink pin A.
+    let parent_retained = central.call(
+        &parent_repo,
+        "repo.retain_ref",
+        json!({"ref":"refs/heads/main"}),
+    );
+    assert_eq!(parent_retained["head"], oid(&commit_p));
+    let submodules = central.call(&parent_repo, "submodules", json!({"commit":oid(&commit_p)}));
+    assert_eq!(submodules["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(submodules["entries"][0]["path"], "deps/shared");
+    assert_eq!(submodules["entries"][0]["oid"], oid(&commit_a));
+
+    // Sync child (whose main is at B) and retain exact historical commit A.
+    central.call(&child_repo, "repo.sync", json!({}));
+    let child_retained = central.call(
+        &child_repo,
+        "repo.retain_commit",
+        json!({"repository_identity":"child-project","commit":oid(&commit_a),"ref":"refs/heads/main"}),
+    );
+    assert_eq!(child_retained["commit"], oid(&commit_a));
+
+    let seed_object = |base: &Path, sha: &str, bytes: &[u8]| {
+        let dir = base.join(&sha[..2]).join(&sha[2..4]);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(sha), bytes).unwrap();
+    };
+    let central_child_lfs = central
+        .root
+        .join(format!("repositories/{child_repo}/objects.git/lfs/objects"));
+    seed_object(&central_child_lfs, &v1_sha, &v1);
+    seed_object(&central_child_lfs, &v2_sha, &v2);
+
+    // Verify child A LFS inventory and central custody stream; v2 from B is denied for commit A.
+    let inventory_a = central.call(
+        &child_repo,
+        "lfs.inventory",
+        json!({"commit":oid(&commit_a)}),
+    );
+    assert_eq!(
+        inventory_a["entries"],
+        json!([{
+            "path":{"encoding":"utf8","value":"design/brand logo.bin"},
+            "mode":"100644","blob_oid":oid(&pointer_a_blob),
+            "sha256":v1_sha,"size":v1.len()
+        }])
+    );
+    let fetch_params = json!({
+        "commit":oid(&commit_a),
+        "inventory_sha256":inventory_a["inventory_sha256"],
+        "source":{"kind":"retention","retention_handle":child_retained["retention_handle"]}
+    });
+    let fetched = central.call(&child_repo, "lfs.fetch", fetch_params.clone());
+    assert_eq!(fetched["verified_bytes"], v1.len());
+
+    let mut read_a = json!({
+        "protocol_version":1,"request_id":"read-child-a","operation":"lfs.read",
+        "repository_id":child_repo,"expected_binding_generation":1,"params":fetch_params
+    });
+    read_a["params"]["sha256"] = json!(v1_sha);
+    let mut stream = UnixStream::connect(&central.socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    writeln!(stream, "{read_a}").unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut header_line = String::new();
+    reader.read_line(&mut header_line).unwrap();
+    let header = aq_git_protocol::decode_response(header_line.as_bytes()).unwrap();
+    assert!(header.ok);
+    let expected_len = header.result.unwrap()["size"].as_u64().unwrap() as usize;
+    assert_eq!(expected_len, v1.len());
+    let mut streamed = vec![0_u8; expected_len];
+    reader.read_exact(&mut streamed).unwrap();
+    assert_eq!(streamed, v1);
+
+    let mut read_b_on_a = read_a.clone();
+    read_b_on_a["params"]["sha256"] = json!(v2_sha);
+    assert_eq!(
+        exchange(&central.socket, &read_b_on_a)["error"]["code"],
+        "lfs_scope_denied"
+    );
+
+    // Export separate parent and child artifacts, stage child LFS bytes, and remove upstreams.
+    let parent_artifact = central.call(
+        &parent_repo,
+        "artifact.export",
+        json!({"base":oid(&commit_p),"source":oid(&commit_p),"retention_handle":parent_retained["retention_handle"]}),
+    );
+    let child_artifact = central.call(
+        &child_repo,
+        "artifact.export",
+        json!({"base":oid(&commit_a),"source":oid(&commit_a),"retention_handle":child_retained["retention_handle"]}),
+    );
+    assert_eq!(child_artifact["lfs"]["objects"], 1);
+    transfer(&central, &worker, &parent_artifact);
+    transfer(&central, &worker, &child_artifact);
+    let child_handle = child_artifact["artifact_handle"].as_str().unwrap();
+    seed_object(
+        &worker
+            .root
+            .join(format!("artifacts/incoming/{child_handle}/lfs/objects")),
+        &v1_sha,
+        &v1,
+    );
+    fs::remove_dir_all(&parent_src).unwrap();
+    fs::remove_dir_all(&child_src).unwrap();
+
+    // Restore parent P and child A independently on the cold worker without upstream access.
+    worker.call(
+        &parent_repo,
+        "artifact.import",
+        json!({"artifact_handle":parent_artifact["artifact_handle"]}),
+    );
+    worker.call(
+        &child_repo,
+        "artifact.import",
+        json!({"artifact_handle":child_handle}),
+    );
+    let parent_ws = worker.call(
+        &parent_repo,
+        "workspace.create",
+        json!({"base":oid(&commit_p)}),
+    );
+    let parent_ws_path = Path::new(parent_ws["path"].as_str().unwrap());
+    assert_eq!(git(parent_ws_path, &["rev-parse", "HEAD"]), commit_p);
+    assert_eq!(
+        fs::read(parent_ws_path.join("README.md")).unwrap(),
+        b"parent-P\n"
+    );
+    assert!(!parent_ws_path.join("deps/shared/child.txt").exists());
+
+    let child_ws = worker.call(
+        &child_repo,
+        "workspace.create",
+        json!({"base":oid(&commit_a)}),
+    );
+    let child_ws_path = Path::new(child_ws["path"].as_str().unwrap());
+    assert_eq!(git(child_ws_path, &["rev-parse", "HEAD"]), commit_a);
+    assert_eq!(
+        fs::read(child_ws_path.join("child.txt")).unwrap(),
+        b"child-A\n"
+    );
+    assert_eq!(
+        fs::read_to_string(child_ws_path.join("design/brand logo.bin")).unwrap(),
+        v1_ptr
+    );
+    let worker_inventory = worker.call(
+        &child_repo,
+        "lfs.inventory",
+        json!({"commit":oid(&commit_a)}),
+    );
+    assert_eq!(
+        worker_inventory["inventory_sha256"],
+        inventory_a["inventory_sha256"]
+    );
+    let worker_custody = worker.root.join(format!(
+        "repositories/{child_repo}/objects.git/lfs/objects/{}/{}/{v1_sha}",
+        &v1_sha[..2],
+        &v1_sha[2..4]
+    ));
+    assert_eq!(fs::read(worker_custody).unwrap(), v1);
+
+    // Worker denies direct lfs.read and cross-repository queries stay isolated.
+    assert_eq!(
+        exchange(&worker.socket, &read_a)["error"]["code"],
+        "lfs_scope_denied"
+    );
+    let cross_repo = exchange(
+        &worker.socket,
+        &json!({
+            "protocol_version":1,"request_id":"cross-repo","operation":"lfs.inventory",
+            "repository_id":parent_repo,"expected_binding_generation":1,
+            "params":{"commit":oid(&commit_a)}
+        }),
+    );
+    assert_eq!(cross_repo["ok"], false, "{cross_repo}");
+
+    central.stop();
+    worker.stop();
+}

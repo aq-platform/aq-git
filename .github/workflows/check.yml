@@ -70,7 +70,60 @@ jobs:
           output="$(cargo test -p aq-git-cli --test scenario --locked lfs_official_client_publish)"
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
+      - name: Combined parent gitlink and child LFS checkout scenario
+        run: |
+          set -euo pipefail
+          test -x "$AQ_GIT_TEST_GIT"
+          test -x "$AQ_GIT_TEST_GIT_LFS"
+          output="$(cargo test -p aq-git-cli --test scenario --locked combined_parent_gitlink_and_child_lfs_checkout_scenario)"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
       - run: scripts/check-all
       - run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - run: scripts/check-docs
+      - name: Assemble and verify immutable release inputs from clean checkout
+        id: release_bundle
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            test "$commit" = "${{ github.sha }}"
+          fi
+          bundle_dir="${RUNNER_TEMP}/release-bundle"
+          rm -rf "$bundle_dir"
+          scripts/release-bundle build \
+            --source-dir "$GITHUB_WORKSPACE" \
+            --output-dir "$bundle_dir" \
+            --git-executable "$AQ_GIT_TEST_GIT" \
+            --git-lfs-executable "$AQ_GIT_TEST_GIT_LFS" \
+            --target x86_64-unknown-linux-gnu \
+            --target-dir "${RUNNER_TEMP}/release-target" \
+            --expected-commit "$commit" \
+            --require-pinned-clients
+          if [ -f "$bundle_dir/verification-summary.json" ]; then
+            echo "has_summary=true" >> "$GITHUB_OUTPUT"
+          fi
+          scripts/release-bundle verify \
+            --bundle-dir "$bundle_dir" \
+            --expected-commit "$commit" \
+            --git-executable "$AQ_GIT_TEST_GIT" \
+            --git-lfs-executable "$AQ_GIT_TEST_GIT_LFS" \
+            --probe-binary
+          (cd "$bundle_dir" && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
+          cat "$bundle_dir/verification-summary.json"
+      - name: Retain sanitized verification summary
+        if: always() && steps.release_bundle.outputs.has_summary == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aq-git-verification-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/release-bundle/verification-summary.json
+            ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json
+            ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json.sha256
+      - name: Publish immutable release inputs on protected main
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aq-git-release-${{ github.sha }}
+          path: ${{ runner.temp }}/release-bundle

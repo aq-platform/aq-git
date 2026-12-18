@@ -33,3 +33,18 @@ Use [`api.md`](api.md) for exact request shapes and limits. Run the standalone c
 For retained-result review, aq-server can use `diff.patch.paths` when the operation is advertised and it has the complete authorized path selection from retained evidence. Send the recorded repository UUID, binding generation, and exact base and target commits. Compute the selection digest from the full authorized set before making the request, including unchanged paths and both names of a selected rename. Verify the returned repository, generation, commits and selection digest against that evidence, then decode the patch and verify its byte length and SHA-256. On refusal, missing capability, or an incomplete path inventory, report the scoped patch as unavailable. A full-tree request remains available through `diff.patch` for separately authorized full-tree review.
 
 The process demonstration is executable with `cargo test -p aq-git-cli --test scenario`: it runs two socket services, transfers a retained base, checkpoints worker edits, imports the source centrally, deletes the entire stopped worker volume, then builds and publishes from central retention alone.
+
+## Immutable build consumption
+
+Protected `main` runs of [`.github/workflows/check.yml`](../.github/workflows/check.yml) assemble and verify commit-addressed release inputs with [`scripts/release-bundle`](../scripts/release-bundle) and publish them only from protected `main` as the authenticated GitHub Actions artifact `aq-git-release-<commit>`. Pull-request runs never publish release inputs and never write releases; they retain only the sanitized `aq-git-verification-<commit>` summary.
+
+Consumers such as `aq-server` must pin an exact 40-hex commit SHA (never a moving tag) and retrieve the artifact over an authenticated channel (or rebuild deterministically from `aq-git-<commit>-source.tar.gz` using `cargo build --release --locked`), then verify checksums, archive commit/inventory, source-to-binary build provenance, client version requirements (`git >= 2.43`, `git-lfs >= 3.6.1`), and live capabilities:
+
+```sh
+gh run download <PROTECTED_MAIN_RUN_ID> --repo ElectricJack/aq-git --name aq-git-release-<COMMIT> --dir /tmp/aq-git-bundle
+(cd /tmp/aq-git-bundle && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
+scripts/release-bundle verify --bundle-dir /tmp/aq-git-bundle --expected-commit <COMMIT> \
+  --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs --probe-binary
+```
+
+Verification fails on moving tags, hash-only development manifests lacking build provenance, missing or drifted capabilities, stale or mismatched files, and corrupt archives.

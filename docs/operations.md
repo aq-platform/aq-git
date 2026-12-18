@@ -85,6 +85,18 @@ The manifest records the executable's SHA-256/size, workspace version, selected 
 
 Every generated manifest is `development_not_certified`. Hashing an existing binary and the current source independently does not prove that binary was built from that snapshot; `binary_source_binding.status` remains `not_attested`. Keep build logs, exact toolchain/configuration, test evidence and source snapshot with any candidate installation. The script does not build, package, publish, sign, install, or certify an artifact. Put output outside the source tree or in an ignored directory to avoid a self-referential source hash. Source inventory hashes and executable hashes can be compared between local copies; preserve the full manifest with the candidate binary.
 
+For consumable commit-addressed release inputs (used on protected `main` in CI and by downstream image builds), use [`scripts/release-bundle`](../scripts/release-bundle) rather than a hash-only development manifest:
+
+```sh
+scripts/release-bundle build --source-dir "$PWD" --output-dir /tmp/aq-git-bundle \
+  --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs \
+  --target x86_64-unknown-linux-gnu --target-dir /tmp/aq-git-release-target --require-pinned-clients
+scripts/release-bundle verify --bundle-dir /tmp/aq-git-bundle --expected-commit <40-HEX-COMMIT> \
+  --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs --probe-binary
+```
+
+`scripts/release-bundle build` clones a clean detached checkout of `HEAD`, produces the deterministic `aq-git-<commit>-source.tar.gz` (`git archive | gzip -n`), builds the locked Linux executable with `CARGO_INCREMENTAL=0`, records pre/post-build clean source inventory hashes and `Cargo.lock` inventory alongside `scripts/release-manifest --require-clean`, validates exact protocol examples and live CLI capabilities/scenarios, and writes `SHA256SUMS`, per-asset `.sha256` sidecars, `aq-git-<commit>-capabilities.json`, `aq-git-<commit>-build-record.json`, and sanitized `verification-summary.json`. `scripts/release-bundle verify` rejects moving tags, hash-only manifests, missing capabilities, stale or mismatched files, and corrupt archives.
+
 For replacement or rollback, first stop new caller admission, drain or explicitly classify active operations, terminate/reap owned Git/helper descendants, and stop the service owner before replacing its executable. Preserve any active-incarnation fence and unresolved publication evidence. Take a consistent backup of bindings, journals, retention records/refs, retained objects, workspaces and required artifacts before changing versions. Inspect the candidate's format support and capability/behavior probes against an isolated restored copy before reopening writes. Unknown future state formats must refuse startup; a lower version number is never permission to migrate or delete records.
 
 Rollback requires an older binary that explicitly supports every persisted format and in-flight operation/profile involved. Restore a compatible consistent backup into an isolated root when that cannot be established; never point an unsupported older binary at upgraded state, erase operation IDs, or clear an ownership fence to force startup. Local rollback cannot undo a remote publication. Reconcile indeterminate pushes separately, and retain historical acknowledgements even if a destination later moves. Upgrade/rollback rehearsals, previous-compatible-client checks after the first release, hosted behavior, power-loss durability and full performance acceptance remain release gates rather than properties granted by a checksum.

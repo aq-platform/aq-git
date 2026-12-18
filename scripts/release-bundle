@@ -1,0 +1,1941 @@
+#!/usr/bin/env python3
+"""Build and verify immutable, commit-addressed aq-git release inputs.
+
+Produces and validates from one clean Git checkout:
+  - aq-git-<commit>-source.tar.gz (deterministic git archive + gzip -n)
+  - aq-git-<commit>-<platform>    (locked release executable)
+  - aq-git-<commit>-capabilities.json (machine-readable capability manifest)
+  - aq-git-<commit>-build-record.json (source-to-binary provenance record)
+  - per-asset .sha256 sidecars, combined SHA256SUMS, and verification-summary.json
+
+Consumers resolve an exact 40-hex commit SHA (never a moving tag) and run
+`scripts/release-bundle verify --bundle-dir DIR --expected-commit COMMIT`.
+"""
+import argparse
+import datetime
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import uuid
+
+RELEASE_BUNDLE_VERSION = 1
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+DEFAULT_TARGET_TRIPLE = "x86_64-unknown-linux-gnu"
+DEFAULT_RUST_MINIMUM = "1.96"
+DEFAULT_GIT_MINIMUM = "2.43"
+DEFAULT_GIT_LFS_MINIMUM = "3.6.1"
+TARGET_PLATFORMS = {
+    "x86_64-unknown-linux-gnu": "linux-x86_64",
+    "aarch64-unknown-linux-gnu": "linux-aarch64",
+}
+
+REQUIRED_OPERATIONS = frozenset({
+    "capabilities",
+    "service.metrics",
+    "doctor",
+    "repo.show",
+    "repo.register",
+    "repo.binding-update",
+    "repo.sync",
+    "repo.retain_ref",
+    "repo.retain_commit",
+    "repo.observation",
+    "submodules",
+    "inspect",
+    "tree",
+    "diff",
+    "diff.patch",
+    "diff.patch.paths",
+    "blob",
+    "lfs.inventory",
+    "lfs.fetch",
+    "lfs.read",
+    "lfs.probe",
+    "contains",
+    "query.batch",
+    "workspace.create",
+    "workspace.inspect",
+    "workspace.checkpoint",
+    "workspace.retire",
+    "workspace.snapshot",
+    "artifact.export",
+    "artifact.import",
+    "candidate.create",
+    "candidate.show",
+    "publish",
+    "ref.delete",
+    "operation.show",
+    "operation.reconcile",
+    "operation.resolve",
+    "retention.inspect",
+    "retention.release",
+    "repo.cache-evict",
+    "maintenance",
+    "recovery.clear-fence",
+})
+
+REQUIRED_FEATURE_PROFILES = ("no_attributes_v1", "lfs_v1")
+REQUIRED_GIT_SCALARS = {
+    "checkpoint_author": True,
+    "direct_submodules": "committed_declarations_v1",
+    "gitlink_protection": "authorized_pin_update_v1",
+    "historical_child_retention": "authorized_commit_v1",
+}
+REQUIRED_LFS_CAPABILITIES = {
+    "pointer_discovery": True,
+    "smudge": False,
+    "fetch": True,
+    "read": "verified_raw_v1",
+    "push": True,
+    "source_exchange": "verified_range_v1",
+}
+VALID_RETRY_ADVICE = frozenset({
+    "safe_same_operation",
+    "refresh_inputs",
+    "reconcile_first",
+    "manual",
+})
+FORBIDDEN_SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"signature=[A-Za-z0-9%+/=_-]{8,}", re.IGNORECASE),
+    re.compile(r"Authorization:\s*(?:Bearer|Basic|token)\s+\S+", re.IGNORECASE),
+    re.compile(r"x-access-token:[^\s@]+@", re.IGNORECASE),
+)
+
+
+class BundleError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+def fail(code, message):
+    raise BundleError(code, message)
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, indent=2) + "\n"
+
+
+def write_atomic(path, data, mode=0o644):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".release-bundle-", delete=False) as out:
+            temporary = out.name
+            os.fchmod(out.fileno(), mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def clean_env(extra=None):
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/nonexistent",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cmd(arguments, cwd=None, env=None, stdin_bytes=None, code="command_failed"):
+    result = subprocess.run(
+        arguments,
+        cwd=cwd,
+        env=env if env is not None else clean_env(),
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        detail = f": {stderr[:300]}" if stderr else ""
+        fail(code, f"Command {arguments[0]} exited {result.returncode}{detail}")
+    return result.stdout
+
+
+def git_cmd(git_executable, cwd, arguments, stdin_bytes=None, extra_env=None):
+    env = clean_env(extra_env)
+    return run_cmd(
+        [
+            str(git_executable),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *arguments,
+        ],
+        cwd=cwd,
+        env=env,
+        stdin_bytes=stdin_bytes,
+        code="git_failed",
+    )
+
+
+def parse_version_tuple(version_str, prefix):
+    if not isinstance(version_str, str) or not version_str.startswith(prefix):
+        fail("invalid_client_requirements", f"Version string does not start with {prefix!r}")
+    rest = version_str[len(prefix):].split()[0]
+    match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", rest)
+    if not match:
+        fail("invalid_client_requirements", f"Could not parse numeric version from {version_str!r}")
+    return tuple(int(part) if part is not None else 0 for part in match.groups())
+
+
+def parse_min_tuple(version_str):
+    if not isinstance(version_str, str):
+        fail("invalid_client_requirements", "Minimum version must be a string")
+    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", version_str.strip())
+    if not match:
+        fail("invalid_client_requirements", f"Invalid version requirement {version_str!r}")
+    return tuple(int(part) if part is not None else 0 for part in match.groups())
+
+
+def parse_pinned_clients(source_dir):
+    action = Path(source_dir) / ".github/actions/setup-git-clients/action.yml"
+    pinned = {}
+    if action.is_file():
+        text = action.read_text(encoding="utf-8")
+        for key in ("GIT_VERSION", "GIT_SHA256", "GIT_LFS_VERSION", "GIT_LFS_SHA256"):
+            match = re.search(rf'^\s*{key}:\s*"([^"]+)"', text, re.MULTILINE)
+            if match:
+                pinned[key] = match.group(1)
+    return pinned
+
+
+def parse_cargo_metadata(source_dir):
+    source_dir = Path(source_dir)
+    cargo_toml = tomllib.loads((source_dir / "Cargo.toml").read_text(encoding="utf-8"))
+    workspace_pkg = cargo_toml.get("workspace", {}).get("package", {})
+    workspace_version = workspace_pkg.get("version")
+    rust_minimum = workspace_pkg.get("rust-version", DEFAULT_RUST_MINIMUM)
+    if not isinstance(workspace_version, str) or not workspace_version:
+        fail("invalid_source", "Cannot determine workspace.package.version from Cargo.toml")
+    toolchain_toml = tomllib.loads((source_dir / "rust-toolchain.toml").read_text(encoding="utf-8"))
+    toolchain_channel = toolchain_toml.get("toolchain", {}).get("channel")
+    if not isinstance(toolchain_channel, str) or not toolchain_channel:
+        fail("invalid_source", "Cannot determine toolchain.channel from rust-toolchain.toml")
+    lock_path = source_dir / "Cargo.lock"
+    lock_bytes = lock_path.read_bytes()
+    lock_sha256 = sha256_bytes(lock_bytes)
+    lock_data = tomllib.loads(lock_bytes.decode("utf-8"))
+    packages = []
+    for pkg in lock_data.get("package", []):
+        entry = {"name": pkg["name"], "version": pkg["version"]}
+        if "source" in pkg:
+            entry["source"] = pkg["source"]
+        if "checksum" in pkg:
+            entry["checksum"] = pkg["checksum"]
+        packages.append(entry)
+    packages.sort(key=lambda item: (item["name"], item["version"]))
+    return {
+        "workspace_version": workspace_version,
+        "rust_minimum": rust_minimum,
+        "rust_toolchain_selected": toolchain_channel,
+        "cargo_lock_sha256": lock_sha256,
+        "dependency_inventory": packages,
+    }
+
+
+def check_sanitized(value, label):
+    text = json.dumps(value, sort_keys=True, ensure_ascii=True)
+    for pattern in FORBIDDEN_SECRET_PATTERNS:
+        if pattern.search(text):
+            fail("unsanitized_output", f"Forbidden secret-like pattern detected in {label}")
+
+
+def platform_for_target(target_triple):
+    if target_triple not in TARGET_PLATFORMS:
+        fail("unsupported_target", f"Unsupported target triple: {target_triple}")
+    return TARGET_PLATFORMS[target_triple]
+
+
+def bundle_filenames(commit, platform):
+    prefix = f"aq-git-{commit}"
+    return {
+        "archive": f"{prefix}-source.tar.gz",
+        "binary": f"{prefix}-{platform}",
+        "capabilities": f"{prefix}-capabilities.json",
+        "build_record": f"{prefix}-build-record.json",
+        "checksums": "SHA256SUMS",
+        "summary": "verification-summary.json",
+    }
+
+
+def inspect_elf(binary_path):
+    binary_path = Path(binary_path)
+    with binary_path.open("rb") as handle:
+        magic = handle.read(4)
+    if magic != b"\x7fELF":
+        return {"is_elf": False, "format": "non_elf_executable", "maximum_required_glibc": None}
+    readelf = shutil.which("readelf") or "/usr/bin/readelf"
+    if not Path(readelf).is_file():
+        return {"is_elf": True, "format": "ELF", "maximum_required_glibc": None}
+    header = run_cmd([readelf, "-W", "--file-header", str(binary_path)], code="elf_inspect_failed").decode(
+        "utf-8", errors="replace"
+    )
+    version_info = run_cmd([readelf, "-W", "--version-info", str(binary_path)], code="elf_inspect_failed").decode(
+        "utf-8", errors="replace"
+    )
+    machine = "ELF 64-bit x86-64" if "X86-64" in header or "AMD x86-64" in header else (
+        "ELF 64-bit aarch64" if "AArch64" in header else "ELF"
+    )
+    versions = {
+        tuple(int(part) for part in found.split("."))
+        for found in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", version_info)
+    }
+    max_glibc = ".".join(str(part) for part in max(versions)) if versions else None
+    return {"is_elf": True, "format": machine, "maximum_required_glibc": max_glibc}
+
+
+def validate_protocol_examples_map(files_map):
+    """Validate all protocol/v1/examples/* files from a dict[rel_path -> bytes]."""
+    prefix = "protocol/v1/examples/"
+    example_files = {k: v for k, v in files_map.items() if k.startswith(prefix)}
+    if not example_files:
+        fail("missing_protocol_examples", "No protocol/v1/examples files found")
+    counts = {"requests": 0, "responses": 0, "errors": 0, "streams": 0, "other_json": 0}
+    capabilities_example = None
+    for rel, raw in sorted(example_files.items()):
+        sub = rel[len(prefix):]
+        if sub.endswith(".stream"):
+            counts["streams"] += 1
+            newline = raw.find(b"\n")
+            if newline == -1:
+                fail("invalid_protocol_example", f"Stream fixture missing NDJSON header newline: {rel}")
+            try:
+                header = json.loads(raw[:newline].decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                fail("invalid_protocol_example", f"Invalid stream header JSON in {rel}: {exc}")
+            payload = raw[newline + 1:]
+            if header.get("protocol_version") != 1 or header.get("ok") is not True:
+                fail("invalid_protocol_example", f"Invalid stream header envelope in {rel}")
+            result = header.get("result") or {}
+            if result.get("size") != len(payload) or result.get("sha256") != sha256_bytes(payload):
+                fail("invalid_protocol_example", f"Stream payload digest/size mismatch in {rel}")
+            continue
+        if not sub.endswith(".json"):
+            continue
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            fail("invalid_protocol_example", f"Invalid JSON in {rel}: {exc}")
+        if not isinstance(doc, dict):
+            fail("invalid_protocol_example", f"Protocol example is not a JSON object: {rel}")
+        if sub.startswith("errors/"):
+            counts["errors"] += 1
+            error = doc.get("error")
+            if (
+                doc.get("protocol_version") != 1
+                or doc.get("ok") is not False
+                or not isinstance(error, dict)
+                or not error.get("code")
+                or error.get("retry") not in VALID_RETRY_ADVICE
+            ):
+                fail("invalid_protocol_example", f"Malformed error example: {rel}")
+        elif sub.endswith(".request.json"):
+            counts["requests"] += 1
+            if (
+                doc.get("protocol_version") != 1
+                or not isinstance(doc.get("request_id"), str)
+                or not doc.get("request_id")
+                or not isinstance(doc.get("operation"), str)
+                or not isinstance(doc.get("params"), dict)
+            ):
+                fail("invalid_protocol_example", f"Malformed request example: {rel}")
+        elif sub.endswith(".response.json") or sub.endswith(".replay.json"):
+            counts["responses"] += 1
+            ok = doc.get("ok")
+            if doc.get("protocol_version") != 1 or not isinstance(ok, bool):
+                fail("invalid_protocol_example", f"Malformed response example: {rel}")
+            if ok:
+                if "result" not in doc or "error" in doc:
+                    fail("invalid_protocol_example", f"Malformed success response example: {rel}")
+            else:
+                error = doc.get("error")
+                if (
+                    "result" in doc
+                    or not isinstance(error, dict)
+                    or not error.get("code")
+                    or error.get("retry") not in VALID_RETRY_ADVICE
+                ):
+                    fail("invalid_protocol_example", f"Malformed failure response example: {rel}")
+            if sub == "capabilities.response.json":
+                if not ok:
+                    fail("invalid_protocol_example", "capabilities.response.json must have ok=true")
+                capabilities_example = doc
+        else:
+            counts["other_json"] += 1
+    if capabilities_example is None:
+        fail("missing_protocol_examples", "Missing protocol/v1/examples/capabilities.response.json")
+    if counts["requests"] < 42 or counts["responses"] < 42 or counts["errors"] < 30 or counts["streams"] < 1:
+        fail("missing_protocol_examples", f"Incomplete protocol example set: {counts}")
+    return capabilities_example, counts
+
+
+def validate_capabilities_against_contract(
+    caps_result,
+    example_caps_doc,
+    lfs_probe,
+    git_minimum=DEFAULT_GIT_MINIMUM,
+    git_lfs_minimum=DEFAULT_GIT_LFS_MINIMUM,
+    require_lfs_probe=True,
+):
+    if not isinstance(caps_result, dict):
+        fail("missing_capability", "Capabilities payload must be a JSON object")
+    if caps_result.get("protocol_version") != 1:
+        fail("missing_capability", f"Expected protocol_version 1, got {caps_result.get('protocol_version')!r}")
+    if caps_result.get("state_format_version") != 1:
+        fail("missing_capability", f"Expected state_format_version 1, got {caps_result.get('state_format_version')!r}")
+    if caps_result.get("artifact_format_version") not in (None, 1):
+        fail("missing_capability", f"Unexpected artifact_format_version {caps_result.get('artifact_format_version')!r}")
+    ops = caps_result.get("operations")
+    direct_ops = caps_result.get("direct_only_operations", [])
+    if not isinstance(ops, list) or not isinstance(direct_ops, list):
+        fail("missing_capability", "Capabilities operations must be arrays")
+    advertised_ops = set(ops) | set(direct_ops)
+    missing_ops = sorted(REQUIRED_OPERATIONS - advertised_ops)
+    if missing_ops:
+        fail("missing_capability", f"Missing required operations: {', '.join(missing_ops)}")
+    example_result = example_caps_doc.get("result", {})
+    example_ops = set(example_result.get("operations", []))
+    missing_example_ops = sorted(example_ops - advertised_ops)
+    if missing_example_ops:
+        fail("capability_mismatch", f"CLI missing operations declared in capabilities.response.json: {', '.join(missing_example_ops)}")
+    git_caps = caps_result.get("git")
+    if not isinstance(git_caps, dict):
+        fail("missing_capability", "Capabilities missing git object")
+    profiles = git_caps.get("feature_profiles")
+    if not isinstance(profiles, list):
+        fail("missing_capability", "Capabilities missing git.feature_profiles")
+    for profile in REQUIRED_FEATURE_PROFILES:
+        if profile not in profiles:
+            fail("missing_capability", f"Missing required feature profile {profile!r}")
+    for key, expected in REQUIRED_GIT_SCALARS.items():
+        if git_caps.get(key) != expected:
+            fail("missing_capability", f"Capability git.{key} must be {expected!r}, got {git_caps.get(key)!r}")
+    lfs_caps = git_caps.get("lfs")
+    if not isinstance(lfs_caps, dict):
+        fail("missing_capability", "Capabilities missing git.lfs object")
+    for key, expected in REQUIRED_LFS_CAPABILITIES.items():
+        if lfs_caps.get(key) != expected:
+            fail("missing_capability", f"Capability git.lfs.{key} must be {expected!r}, got {lfs_caps.get(key)!r}")
+    # Also ensure every key/value advertised in the protocol example matches the CLI.
+    example_git = example_result.get("git", {})
+    for key, expected in example_git.items():
+        if key == "feature_profiles":
+            for profile in expected:
+                if profile not in profiles:
+                    fail("capability_mismatch", f"CLI missing feature profile {profile!r} from protocol example")
+        elif key == "lfs":
+            for lfs_key, lfs_val in expected.items():
+                if lfs_caps.get(lfs_key) != lfs_val:
+                    fail("capability_mismatch", f"CLI git.lfs.{lfs_key} differs from protocol example")
+        elif git_caps.get(key) != expected:
+            fail("capability_mismatch", f"CLI git.{key} differs from protocol example")
+    limits = caps_result.get("limits")
+    if not isinstance(limits, dict):
+        fail("missing_capability", "Capabilities missing limits object")
+    for lim_key, lim_val in example_result.get("limits", {}).items():
+        actual_lim = limits.get(lim_key)
+        if not isinstance(actual_lim, int) or actual_lim < lim_val:
+            fail("capability_mismatch", f"Limit {lim_key} is {actual_lim!r}, expected >= {lim_val!r}")
+    if require_lfs_probe:
+        if not isinstance(lfs_probe, dict):
+            fail("invalid_client_requirements", "Missing lfs.probe result")
+        if lfs_probe.get("strict_pointer") is not True:
+            fail("invalid_client_requirements", "lfs.probe strict_pointer must be true")
+        git_ver = parse_version_tuple(lfs_probe.get("git_version", ""), "git version ")
+        lfs_ver = parse_version_tuple(lfs_probe.get("git_lfs_version", ""), "git-lfs/")
+        if git_ver < parse_min_tuple(git_minimum):
+            fail("invalid_client_requirements", f"Observed Git {git_ver} is below minimum {git_minimum}")
+        if lfs_ver < parse_min_tuple(git_lfs_minimum):
+            fail("invalid_client_requirements", f"Observed git-lfs {lfs_ver} is below minimum {git_lfs_minimum}")
+    return {
+        "operations_count": len(advertised_ops),
+        "required_operations_verified": len(REQUIRED_OPERATIONS),
+        "feature_profiles": sorted(set(profiles)),
+        "lfs": dict(lfs_caps),
+        "direct_submodules": git_caps["direct_submodules"],
+        "gitlink_protection": git_caps["gitlink_protection"],
+        "historical_child_retention": git_caps["historical_child_retention"],
+    }
+
+
+def invoke_aq_git_direct(binary, state_dir, git_executable, git_lfs_executable, operation, params=None,
+                         repository_id=None, generation=None, mutate=False, lfs_output=None):
+    req = {
+        "protocol_version": 1,
+        "request_id": str(uuid.uuid4()),
+        "operation": operation,
+        "params": params if params is not None else {},
+    }
+    if repository_id is not None:
+        req["repository_id"] = repository_id
+    if generation is not None:
+        req["expected_binding_generation"] = generation
+    if mutate:
+        req["operation_id"] = str(uuid.uuid4())
+    cmd = [
+        str(binary),
+        "--state-dir",
+        str(state_dir),
+        "--git-executable",
+        str(git_executable),
+    ]
+    if git_lfs_executable is not None:
+        cmd.extend(["--git-lfs-executable", str(git_lfs_executable)])
+    if lfs_output is not None:
+        cmd.extend(["--lfs-output", str(lfs_output)])
+    cmd.extend(["--json", "--input", "-", operation])
+    result = subprocess.run(
+        cmd,
+        input=json.dumps(req).encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=clean_env(),
+        check=False,
+    )
+    try:
+        response = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        fail("cli_probe_failed", f"{operation} returned non-JSON output (exit {result.returncode}): {stderr[:200]} ({exc})")
+    return result.returncode, response
+
+
+def probe_cli_binary(binary, git_executable, git_lfs_executable, expected_workspace_version,
+                     require_lfs_probe=True):
+    version_out = run_cmd([str(binary), "--version"], code="cli_identity_failed").decode("utf-8").strip()
+    expected_cli_version = f"aq-git {expected_workspace_version}"
+    if version_out != expected_cli_version:
+        fail("cli_identity_mismatch", f"Expected CLI version {expected_cli_version!r}, got {version_out!r}")
+    with tempfile.TemporaryDirectory(prefix="aq-git-probe-", dir="/tmp") as tmp:
+        state_dir = Path(tmp) / "state"
+        rc, caps_resp = invoke_aq_git_direct(
+            binary, state_dir, git_executable, git_lfs_executable, "capabilities"
+        )
+        if rc != 0 or caps_resp.get("ok") is not True:
+            fail("cli_probe_failed", f"capabilities failed with exit {rc}: {caps_resp.get('error')}")
+        caps_result = caps_resp["result"]
+        if caps_result.get("version") not in (None, expected_workspace_version):
+            fail(
+                "cli_identity_mismatch",
+                f"capabilities version {caps_result.get('version')!r} != {expected_workspace_version!r}",
+            )
+        lfs_probe = None
+        if git_lfs_executable is not None:
+            rc_probe, probe_resp = invoke_aq_git_direct(
+                binary, state_dir, git_executable, git_lfs_executable, "lfs.probe"
+            )
+            if rc_probe != 0 or probe_resp.get("ok") is not True:
+                fail("lfs_probe_failed", f"lfs.probe failed with exit {rc_probe}: {probe_resp.get('error')}")
+            lfs_probe = probe_resp["result"]
+        elif require_lfs_probe:
+            fail("invalid_client_requirements", "--git-lfs-executable is required to probe official git-lfs")
+    return version_out, caps_result, lfs_probe
+
+
+def _seed_lfs_object(objects_root, sha_hex, data):
+    target_dir = Path(objects_root) / sha_hex[:2] / sha_hex[2:4]
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / sha_hex).write_bytes(data)
+
+
+def _stage_artifact(from_state, to_state, handle, extra_lfs=None):
+    src = Path(from_state) / "artifacts" / handle
+    dst = Path(to_state) / "artifacts" / "incoming" / handle
+    dst.mkdir(parents=True, exist_ok=True)
+    for name in ("manifest.json", "objects.bundle"):
+        if (src / name).exists():
+            shutil.copy2(src / name, dst / name)
+    for sha_hex, data in (extra_lfs or []):
+        _seed_lfs_object(dst / "lfs" / "objects", sha_hex, data)
+
+
+def _lfs_pointer(data, git_lfs_executable=None):
+    digest = sha256_bytes(data)
+    expected = f"version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {len(data)}\n"
+    if git_lfs_executable is not None:
+        with tempfile.NamedTemporaryFile(dir="/tmp", prefix="aq-lfs-ptr-", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+        try:
+            out = run_cmd([str(git_lfs_executable), "pointer", "--file", str(tmp_path)], code="lfs_pointer_failed")
+            text = out.decode("utf-8")
+            if text != expected:
+                fail("lfs_pointer_mismatch", "Official git-lfs pointer output differed from canonical SHA-256 pointer")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    return expected, digest
+
+
+def _must_ok(binary, state_dir, git_executable, git_lfs_executable, operation, params=None,
+             repository_id=None, generation=None, mutate=False, lfs_output=None):
+    rc, resp = invoke_aq_git_direct(
+        binary, state_dir, git_executable, git_lfs_executable, operation,
+        params=params, repository_id=repository_id, generation=generation,
+        mutate=mutate, lfs_output=lfs_output,
+    )
+    if rc != 0 or resp.get("ok") is not True:
+        fail("scenario_failed", f"{operation} failed (exit {rc}): {resp.get('error')}")
+    return resp["result"]
+
+
+def _git_author_env():
+    return {
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.test",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.test",
+        "GIT_AUTHOR_DATE": "@1700000000 +0000",
+        "GIT_COMMITTER_DATE": "@1700000000 +0000",
+    }
+
+
+def run_live_scenarios(binary, git_executable, git_lfs_executable):
+    """Exercise ordinary, gitlink-only, LFS-only, and combined checkout paths against the built binary."""
+    outcomes = {}
+    with tempfile.TemporaryDirectory(prefix="aq-git-scenarios-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        g_env = _git_author_env()
+
+        # 1. Ordinary repository path (sync -> workspace -> checkpoint -> candidate -> publish).
+        ord_dir = root / "ordinary"
+        ord_remote = ord_dir / "remote.git"
+        ord_seed = ord_dir / "seed"
+        ord_state = ord_dir / "central"
+        ord_remote.mkdir(parents=True)
+        ord_seed.mkdir(parents=True)
+        git_cmd(git_executable, ord_remote, ["init", "--bare"])
+        git_cmd(git_executable, ord_seed, ["init", "-b", "main"])
+        (ord_seed / "hello.txt").write_text("hello\n", encoding="utf-8")
+        git_cmd(git_executable, ord_seed, ["add", "hello.txt"])
+        git_cmd(git_executable, ord_seed, ["commit", "-m", "initial"], extra_env=g_env)
+        base_oid = git_cmd(git_executable, ord_seed, ["rev-parse", "HEAD"]).decode().strip()
+        git_cmd(git_executable, ord_seed, ["push", str(ord_remote), "main"])
+        ord_repo = str(uuid.uuid4())
+        _must_ok(
+            binary, ord_state, git_executable, git_lfs_executable, "repo.register",
+            params={
+                "identity": "ordinary-project", "mode": "central", "remote_url": str(ord_remote),
+                "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
+                "allowed_targets": ["refs/heads/main"], "feature_profile": "no_attributes_v1",
+            },
+            repository_id=ord_repo, generation=0, mutate=True,
+        )
+        _must_ok(binary, ord_state, git_executable, git_lfs_executable, "repo.sync",
+                 repository_id=ord_repo, generation=1, mutate=True)
+        ws = _must_ok(
+            binary, ord_state, git_executable, git_lfs_executable, "workspace.create",
+            params={"base": {"algorithm": "sha1", "hex": base_oid}},
+            repository_id=ord_repo, generation=1, mutate=True,
+        )
+        ws_path = Path(ws["path"])
+        (ws_path / "hello.txt").write_text("hello updated\n", encoding="utf-8")
+        cp = _must_ok(
+            binary, ord_state, git_executable, git_lfs_executable, "workspace.checkpoint",
+            params={
+                "workspace_id": ws["workspace_id"], "expected_generation": 1,
+                "expected_head": {"algorithm": "sha1", "hex": base_oid}, "quiescent": True,
+                "mode": "all",
+                "commit": {"name": "Fixture", "email": "fixture@example.test", "message": "ordinary edit"},
+            },
+            repository_id=ord_repo, generation=1, mutate=True,
+        )
+        cand = _must_ok(
+            binary, ord_state, git_executable, git_lfs_executable, "candidate.create",
+            params={
+                "base": {"algorithm": "sha1", "hex": base_oid},
+                "sources": [{"oid": cp["source"], "retention_handle": cp["retention_handle"]}],
+                "commit": {"name": "Fixture", "email": "fixture@example.test", "message": "publish ordinary"},
+            },
+            repository_id=ord_repo, generation=1, mutate=True,
+        )
+        pub = _must_ok(
+            binary, ord_state, git_executable, git_lfs_executable, "publish",
+            params={
+                "candidate_id": cand["candidate_id"], "target": "refs/heads/main",
+                "expected_old": {"algorithm": "sha1", "hex": base_oid},
+            },
+            repository_id=ord_repo, generation=1, mutate=True,
+        )
+        if pub.get("outcome") != "applied":
+            fail("scenario_failed", f"Ordinary publish did not apply: {pub}")
+        remote_head = git_cmd(git_executable, ord_remote, ["rev-parse", "refs/heads/main"]).decode().strip()
+        if remote_head != cand["candidate"]["hex"]:
+            fail("scenario_failed", "Ordinary publish remote head mismatch")
+        outcomes["ordinary"] = {"status": "passed", "published_commit": remote_head}
+
+        # 2. Gitlink-only path (Parent P pins deps/shared -> Child A; child main moves to B; cold restore of A).
+        gl_dir = root / "gitlink_only"
+        gl_child = gl_dir / "child-project"
+        gl_parent = gl_dir / "parent-project"
+        gl_central = gl_dir / "central"
+        gl_worker = gl_dir / "worker"
+        gl_child.mkdir(parents=True)
+        gl_parent.mkdir(parents=True)
+        git_cmd(git_executable, gl_child, ["init", "-b", "main"])
+        (gl_child / "file.txt").write_text("child-A\n", encoding="utf-8")
+        git_cmd(git_executable, gl_child, ["add", "file.txt"])
+        git_cmd(git_executable, gl_child, ["commit", "-m", "child A"], extra_env=g_env)
+        child_a = git_cmd(git_executable, gl_child, ["rev-parse", "HEAD"]).decode().strip()
+        (gl_child / "file.txt").write_text("child-B\n", encoding="utf-8")
+        git_cmd(git_executable, gl_child, ["commit", "-am", "child B"], extra_env=g_env)
+        child_b = git_cmd(git_executable, gl_child, ["rev-parse", "HEAD"]).decode().strip()
+        if child_a == child_b:
+            fail("scenario_failed", "Child commits A and B must differ")
+        git_cmd(git_executable, gl_parent, ["init", "-b", "main"])
+        (gl_parent / ".gitmodules").write_text(
+            '[submodule "shared"]\npath = deps/shared\nurl = ../child-project.git\n', encoding="utf-8"
+        )
+        (gl_parent / "README.md").write_text("parent P\n", encoding="utf-8")
+        git_cmd(git_executable, gl_parent, ["add", ".gitmodules", "README.md"])
+        git_cmd(git_executable, gl_parent, ["update-index", "--add", "--cacheinfo", f"160000,{child_a},deps/shared"])
+        git_cmd(git_executable, gl_parent, ["commit", "-m", "parent P pins A"], extra_env=g_env)
+        parent_p = git_cmd(git_executable, gl_parent, ["rev-parse", "HEAD"]).decode().strip()
+
+        gl_parent_repo = str(uuid.uuid4())
+        gl_child_repo = str(uuid.uuid4())
+        _must_ok(
+            binary, gl_central, git_executable, git_lfs_executable, "repo.register",
+            params={
+                "identity": "parent-project", "mode": "central", "remote_url": str(gl_parent),
+                "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
+            },
+            repository_id=gl_parent_repo, generation=0, mutate=True,
+        )
+        _must_ok(
+            binary, gl_central, git_executable, git_lfs_executable, "repo.register",
+            params={
+                "identity": "child-project", "mode": "central", "remote_url": str(gl_child),
+                "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
+            },
+            repository_id=gl_child_repo, generation=0, mutate=True,
+        )
+        _must_ok(
+            binary, gl_worker, git_executable, git_lfs_executable, "repo.register",
+            params={"identity": "child-project", "mode": "worker"},
+            repository_id=gl_child_repo, generation=0, mutate=True,
+        )
+        _must_ok(binary, gl_central, git_executable, git_lfs_executable, "repo.sync",
+                 repository_id=gl_parent_repo, generation=1, mutate=True)
+        subs = _must_ok(
+            binary, gl_central, git_executable, git_lfs_executable, "submodules",
+            params={"commit": {"algorithm": "sha1", "hex": parent_p}},
+            repository_id=gl_parent_repo, generation=1,
+        )
+        if len(subs["entries"]) != 1 or subs["entries"][0]["path"] != "deps/shared" or subs["entries"][0]["oid"]["hex"] != child_a:
+            fail("scenario_failed", f"Gitlink discovery did not resolve exact child A: {subs}")
+        _must_ok(binary, gl_central, git_executable, git_lfs_executable, "repo.sync",
+                 repository_id=gl_child_repo, generation=1, mutate=True)
+        retained_a = _must_ok(
+            binary, gl_central, git_executable, git_lfs_executable, "repo.retain_commit",
+            params={
+                "repository_identity": "child-project",
+                "commit": {"algorithm": "sha1", "hex": child_a},
+                "ref": "refs/heads/main",
+            },
+            repository_id=gl_child_repo, generation=1, mutate=True,
+        )
+        exported_a = _must_ok(
+            binary, gl_central, git_executable, git_lfs_executable, "artifact.export",
+            params={
+                "base": {"algorithm": "sha1", "hex": child_a},
+                "source": {"algorithm": "sha1", "hex": child_a},
+                "retention_handle": retained_a["retention_handle"],
+            },
+            repository_id=gl_child_repo, generation=1, mutate=True,
+        )
+        _stage_artifact(gl_central, gl_worker, exported_a["artifact_handle"])
+        shutil.rmtree(gl_child)
+        _must_ok(
+            binary, gl_worker, git_executable, git_lfs_executable, "artifact.import",
+            params={"artifact_handle": exported_a["artifact_handle"]},
+            repository_id=gl_child_repo, generation=1, mutate=True,
+        )
+        child_ws = _must_ok(
+            binary, gl_worker, git_executable, git_lfs_executable, "workspace.create",
+            params={"base": {"algorithm": "sha1", "hex": child_a}},
+            repository_id=gl_child_repo, generation=1, mutate=True,
+        )
+        restored_bytes = (Path(child_ws["path"]) / "file.txt").read_bytes()
+        if restored_bytes != b"child-A\n":
+            fail("scenario_failed", f"Expected child-A bytes, got {restored_bytes!r}")
+        outcomes["gitlink_only"] = {"status": "passed", "parent_commit": parent_p, "child_a": child_a, "child_b": child_b}
+
+        if git_lfs_executable is None:
+            outcomes["lfs_only"] = {"status": "skipped_missing_git_lfs"}
+            outcomes["combined_parent_gitlink_child_lfs"] = {"status": "skipped_missing_git_lfs"}
+            return outcomes
+
+        # Prepare exact task-specified LFS asset payloads.
+        v1 = bytes(range(256)) * 4096
+        v2 = v1 + b"revision 2"
+        v1_ptr, v1_sha = _lfs_pointer(v1, git_lfs_executable)
+        v2_ptr, v2_sha = _lfs_pointer(v2, git_lfs_executable)
+
+        # 3. LFS-only path (edit + revert history, pointer verification, offline custody, lfs.read).
+        lfs_dir = root / "lfs_only"
+        lfs_src = lfs_dir / "origin"
+        lfs_central = lfs_dir / "central"
+        lfs_worker = lfs_dir / "worker"
+        (lfs_src / "design").mkdir(parents=True)
+        git_cmd(git_executable, lfs_src, ["init", "-b", "main"])
+        (lfs_src / "design/.gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+        (lfs_src / "design/brand logo.bin").write_text(v1_ptr, encoding="utf-8")
+        git_cmd(git_executable, lfs_src, ["add", "."])
+        git_cmd(git_executable, lfs_src, ["commit", "-m", "track asset v1"], extra_env=g_env)
+        c_v1 = git_cmd(git_executable, lfs_src, ["rev-parse", "HEAD"]).decode().strip()
+        (lfs_src / "design/brand logo.bin").write_text(v2_ptr, encoding="utf-8")
+        git_cmd(git_executable, lfs_src, ["commit", "-am", "edit asset v2"], extra_env=g_env)
+        c_v2 = git_cmd(git_executable, lfs_src, ["rev-parse", "HEAD"]).decode().strip()
+        git_cmd(git_executable, lfs_src, ["revert", "--no-edit", c_v2], extra_env=g_env)
+        c_rev = git_cmd(git_executable, lfs_src, ["rev-parse", "HEAD"]).decode().strip()
+
+        lfs_repo = str(uuid.uuid4())
+        _must_ok(
+            binary, lfs_central, git_executable, git_lfs_executable, "repo.register",
+            params={
+                "identity": "lfs-project", "mode": "central", "remote_url": str(lfs_src),
+                "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
+                "feature_profile": "lfs_v1",
+            },
+            repository_id=lfs_repo, generation=0, mutate=True,
+        )
+        _must_ok(
+            binary, lfs_worker, git_executable, git_lfs_executable, "repo.register",
+            params={"identity": "lfs-project", "mode": "worker", "feature_profile": "lfs_v1"},
+            repository_id=lfs_repo, generation=0, mutate=True,
+        )
+        retained_lfs = _must_ok(
+            binary, lfs_central, git_executable, git_lfs_executable, "repo.retain_ref",
+            params={"ref": "refs/heads/main"},
+            repository_id=lfs_repo, generation=1, mutate=True,
+        )
+        central_lfs_pool = lfs_central / "repositories" / lfs_repo / "objects.git" / "lfs" / "objects"
+        _seed_lfs_object(central_lfs_pool, v1_sha, v1)
+        _seed_lfs_object(central_lfs_pool, v2_sha, v2)
+        exported_lfs = _must_ok(
+            binary, lfs_central, git_executable, git_lfs_executable, "artifact.export",
+            params={
+                "base": {"algorithm": "sha1", "hex": c_v1},
+                "source": {"algorithm": "sha1", "hex": c_rev},
+                "retention_handle": retained_lfs["retention_handle"],
+            },
+            repository_id=lfs_repo, generation=1, mutate=True,
+        )
+        if exported_lfs.get("lfs", {}).get("objects") != 2:
+            fail("scenario_failed", f"Expected 2 LFS objects across edit+revert range, got {exported_lfs.get('lfs')}")
+        _stage_artifact(lfs_central, lfs_worker, exported_lfs["artifact_handle"], [(v1_sha, v1), (v2_sha, v2)])
+        _must_ok(
+            binary, lfs_worker, git_executable, git_lfs_executable, "artifact.import",
+            params={"artifact_handle": exported_lfs["artifact_handle"]},
+            repository_id=lfs_repo, generation=1, mutate=True,
+        )
+        for label, commit_hex, expected_sha, expected_bytes in (
+            ("edited", c_v2, v2_sha, v2),
+            ("reverted", c_rev, v1_sha, v1),
+        ):
+            inv = _must_ok(
+                binary, lfs_central, git_executable, git_lfs_executable, "lfs.inventory",
+                params={"commit": {"algorithm": "sha1", "hex": commit_hex}},
+                repository_id=lfs_repo, generation=1,
+            )
+            entry = inv["entries"][0]
+            if entry["sha256"] != expected_sha or entry["size"] != len(expected_bytes):
+                fail("scenario_failed", f"LFS inventory mismatch for {label}")
+            out_file = lfs_dir / f"read-{label}.bin"
+            _must_ok(
+                binary, lfs_central, git_executable, git_lfs_executable, "lfs.read",
+                params={
+                    "commit": {"algorithm": "sha1", "hex": commit_hex},
+                    "inventory_sha256": inv["inventory_sha256"],
+                    "source": {"kind": "retention", "retention_handle": exported_lfs["retention_handle"]},
+                    "sha256": expected_sha,
+                },
+                repository_id=lfs_repo, generation=1, lfs_output=out_file,
+            )
+            if sha256_file(out_file) != expected_sha or out_file.stat().st_size != len(expected_bytes):
+                fail("scenario_failed", f"LFS read bytes mismatch for {label}")
+        outcomes["lfs_only"] = {
+            "status": "passed",
+            "v1_sha256": v1_sha,
+            "v2_sha256": v2_sha,
+            "verified_revisions": 2,
+        }
+
+        # 4. Combined parent gitlink + child LFS checkout scenario.
+        cb_dir = root / "combined"
+        cb_child = cb_dir / "child-project"
+        cb_parent = cb_dir / "parent-project"
+        cb_central = cb_dir / "central"
+        cb_worker = cb_dir / "worker"
+        (cb_child / "design").mkdir(parents=True)
+        cb_parent.mkdir(parents=True)
+        git_cmd(git_executable, cb_child, ["init", "-b", "main"])
+        (cb_child / "design/.gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+        (cb_child / "design/brand logo.bin").write_text(v1_ptr, encoding="utf-8")
+        (cb_child / "child.txt").write_text("child-A\n", encoding="utf-8")
+        git_cmd(git_executable, cb_child, ["add", "."])
+        git_cmd(git_executable, cb_child, ["commit", "-m", "child A with LFS asset"], extra_env=g_env)
+        cb_a = git_cmd(git_executable, cb_child, ["rev-parse", "HEAD"]).decode().strip()
+        (cb_child / "design/brand logo.bin").write_text(v2_ptr, encoding="utf-8")
+        (cb_child / "child.txt").write_text("child-B\n", encoding="utf-8")
+        git_cmd(git_executable, cb_child, ["commit", "-am", "child B"], extra_env=g_env)
+        cb_b = git_cmd(git_executable, cb_child, ["rev-parse", "HEAD"]).decode().strip()
+
+        git_cmd(git_executable, cb_parent, ["init", "-b", "main"])
+        (cb_parent / "README.md").write_text("parent-P\n", encoding="utf-8")
+        (cb_parent / ".gitmodules").write_text(
+            '[submodule "shared"]\npath = deps/shared\nurl = ../child-project.git\n', encoding="utf-8"
+        )
+        git_cmd(git_executable, cb_parent, ["add", "README.md", ".gitmodules"])
+        git_cmd(git_executable, cb_parent, ["update-index", "--add", "--cacheinfo", f"160000,{cb_a},deps/shared"])
+        git_cmd(git_executable, cb_parent, ["commit", "-m", "parent P pins child A"], extra_env=g_env)
+        cb_p = git_cmd(git_executable, cb_parent, ["rev-parse", "HEAD"]).decode().strip()
+
+        cb_parent_repo = str(uuid.uuid4())
+        cb_child_repo = str(uuid.uuid4())
+        _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "repo.register",
+            params={
+                "identity": "parent-project", "mode": "central", "remote_url": str(cb_parent),
+                "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
+                "feature_profile": "no_attributes_v1",
+            },
+            repository_id=cb_parent_repo, generation=0, mutate=True,
+        )
+        _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "repo.register",
+            params={
+                "identity": "child-project", "mode": "central", "remote_url": str(cb_child),
+                "allow_file_transport": True, "allowed_refs": ["refs/heads/main"],
+                "feature_profile": "lfs_v1",
+            },
+            repository_id=cb_child_repo, generation=0, mutate=True,
+        )
+        _must_ok(
+            binary, cb_worker, git_executable, git_lfs_executable, "repo.register",
+            params={"identity": "parent-project", "mode": "worker", "feature_profile": "no_attributes_v1"},
+            repository_id=cb_parent_repo, generation=0, mutate=True,
+        )
+        _must_ok(
+            binary, cb_worker, git_executable, git_lfs_executable, "repo.register",
+            params={"identity": "child-project", "mode": "worker", "feature_profile": "lfs_v1"},
+            repository_id=cb_child_repo, generation=0, mutate=True,
+        )
+        p_ret = _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "repo.retain_ref",
+            params={"ref": "refs/heads/main"},
+            repository_id=cb_parent_repo, generation=1, mutate=True,
+        )
+        cb_subs = _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "submodules",
+            params={"commit": {"algorithm": "sha1", "hex": cb_p}},
+            repository_id=cb_parent_repo, generation=1,
+        )
+        if cb_subs["entries"][0]["oid"]["hex"] != cb_a:
+            fail("scenario_failed", "Combined scenario parent did not resolve exact child A")
+        _must_ok(binary, cb_central, git_executable, git_lfs_executable, "repo.sync",
+                 repository_id=cb_child_repo, generation=1, mutate=True)
+        c_ret = _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "repo.retain_commit",
+            params={
+                "repository_identity": "child-project",
+                "commit": {"algorithm": "sha1", "hex": cb_a},
+                "ref": "refs/heads/main",
+            },
+            repository_id=cb_child_repo, generation=1, mutate=True,
+        )
+        cb_central_lfs = cb_central / "repositories" / cb_child_repo / "objects.git" / "lfs" / "objects"
+        _seed_lfs_object(cb_central_lfs, v1_sha, v1)
+        _seed_lfs_object(cb_central_lfs, v2_sha, v2)
+        cb_inv = _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "lfs.inventory",
+            params={"commit": {"algorithm": "sha1", "hex": cb_a}},
+            repository_id=cb_child_repo, generation=1,
+        )
+        cb_read_out = cb_dir / "combined-child-a.bin"
+        _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "lfs.read",
+            params={
+                "commit": {"algorithm": "sha1", "hex": cb_a},
+                "inventory_sha256": cb_inv["inventory_sha256"],
+                "source": {"kind": "retention", "retention_handle": c_ret["retention_handle"]},
+                "sha256": v1_sha,
+            },
+            repository_id=cb_child_repo, generation=1, lfs_output=cb_read_out,
+        )
+        if sha256_file(cb_read_out) != v1_sha:
+            fail("scenario_failed", "Combined scenario child A asset SHA-256 mismatch")
+        # Ensure child B's v2 object is denied at commit A.
+        rc_denied, resp_denied = invoke_aq_git_direct(
+            binary, cb_central, git_executable, git_lfs_executable, "lfs.read",
+            params={
+                "commit": {"algorithm": "sha1", "hex": cb_a},
+                "inventory_sha256": cb_inv["inventory_sha256"],
+                "source": {"kind": "retention", "retention_handle": c_ret["retention_handle"]},
+                "sha256": v2_sha,
+            },
+            repository_id=cb_child_repo, generation=1, lfs_output=cb_dir / "denied.bin",
+        )
+        if rc_denied == 0 or (resp_denied.get("error") or {}).get("code") != "lfs_scope_denied":
+            fail("scenario_failed", f"Expected lfs_scope_denied for child B object at commit A, got {resp_denied}")
+
+        p_exp = _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "artifact.export",
+            params={
+                "base": {"algorithm": "sha1", "hex": cb_p},
+                "source": {"algorithm": "sha1", "hex": cb_p},
+                "retention_handle": p_ret["retention_handle"],
+            },
+            repository_id=cb_parent_repo, generation=1, mutate=True,
+        )
+        c_exp = _must_ok(
+            binary, cb_central, git_executable, git_lfs_executable, "artifact.export",
+            params={
+                "base": {"algorithm": "sha1", "hex": cb_a},
+                "source": {"algorithm": "sha1", "hex": cb_a},
+                "retention_handle": c_ret["retention_handle"],
+            },
+            repository_id=cb_child_repo, generation=1, mutate=True,
+        )
+        _stage_artifact(cb_central, cb_worker, p_exp["artifact_handle"])
+        _stage_artifact(cb_central, cb_worker, c_exp["artifact_handle"], [(v1_sha, v1)])
+        shutil.rmtree(cb_parent)
+        shutil.rmtree(cb_child)
+        _must_ok(
+            binary, cb_worker, git_executable, git_lfs_executable, "artifact.import",
+            params={"artifact_handle": p_exp["artifact_handle"]},
+            repository_id=cb_parent_repo, generation=1, mutate=True,
+        )
+        _must_ok(
+            binary, cb_worker, git_executable, git_lfs_executable, "artifact.import",
+            params={"artifact_handle": c_exp["artifact_handle"]},
+            repository_id=cb_child_repo, generation=1, mutate=True,
+        )
+        p_ws = _must_ok(
+            binary, cb_worker, git_executable, git_lfs_executable, "workspace.create",
+            params={"base": {"algorithm": "sha1", "hex": cb_p}},
+            repository_id=cb_parent_repo, generation=1, mutate=True,
+        )
+        c_ws = _must_ok(
+            binary, cb_worker, git_executable, git_lfs_executable, "workspace.create",
+            params={"base": {"algorithm": "sha1", "hex": cb_a}},
+            repository_id=cb_child_repo, generation=1, mutate=True,
+        )
+        if (Path(p_ws["path"]) / "deps/shared/child.txt").exists():
+            fail("scenario_failed", "Parent bundle unexpectedly materialized child tree")
+        if (Path(c_ws["path"]) / "child.txt").read_bytes() != b"child-A\n":
+            fail("scenario_failed", "Combined child workspace did not restore exact commit A")
+        if (Path(c_ws["path"]) / "design/brand logo.bin").read_text(encoding="utf-8") != v1_ptr:
+            fail("scenario_failed", "Combined child workspace LFS pointer mismatch")
+        outcomes["combined_parent_gitlink_child_lfs"] = {
+            "status": "passed",
+            "parent_commit": cb_p,
+            "child_a": cb_a,
+            "child_b": cb_b,
+            "asset_sha256": v1_sha,
+        }
+    return outcomes
+
+
+def create_deterministic_archive(clean_checkout, commit, archive_path, git_executable):
+    tar_bytes = git_cmd(
+        git_executable,
+        clean_checkout,
+        ["archive", "--format=tar", f"--prefix=aq-git-{commit}/", commit],
+    )
+    gzip_exe = shutil.which("gzip") or "/usr/bin/gzip"
+    gz_bytes = run_cmd([gzip_exe, "-n"], stdin_bytes=tar_bytes, code="archive_compress_failed")
+    write_atomic(archive_path, gz_bytes, mode=0o644)
+    return len(gz_bytes), sha256_bytes(gz_bytes)
+
+
+def verify_archive(archive_path, expected_commit, expected_files, expected_cargo_lock_sha256,
+                   expected_workspace_version, git_executable=None):
+    archive_path = Path(archive_path)
+    if not archive_path.is_file() or archive_path.is_symlink():
+        fail("missing_bundle_file", f"Missing source archive: {archive_path.name}")
+    try:
+        tar_bytes = gzip.decompress(archive_path.read_bytes())
+    except OSError as exc:
+        fail("corrupt_archive", f"Could not decompress source archive: {exc}")
+    if git_executable is not None:
+        git_commit = run_cmd(
+            [str(git_executable), "get-tar-commit-id"],
+            stdin_bytes=tar_bytes,
+            code="corrupt_archive",
+        ).decode("utf-8", errors="replace").strip()
+        if git_commit != expected_commit:
+            fail(
+                "archive_commit_mismatch",
+                f"git get-tar-commit-id returned {git_commit!r}, expected {expected_commit!r}",
+            )
+    expected_prefix = f"aq-git-{expected_commit}/"
+    actual_entries = {}
+    extracted_files = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tar:
+            pax_commit = tar.pax_headers.get("comment")
+            if pax_commit != expected_commit:
+                fail(
+                    "archive_commit_mismatch",
+                    f"Archive embedded commit {pax_commit!r} != expected {expected_commit!r}",
+                )
+            for member in tar.getmembers():
+                name = member.name
+                if "\x00" in name or name.startswith("/"):
+                    fail("corrupt_archive", f"Unsafe archive path: {name!r}")
+                parts = name.split("/")
+                if ".." in parts or "." in parts:
+                    fail("corrupt_archive", f"Path traversal component in archive: {name!r}")
+                if member.isdir():
+                    if name != expected_prefix.rstrip("/") and not name.startswith(expected_prefix):
+                        fail("corrupt_archive", f"Unexpected directory prefix in archive: {name!r}")
+                    continue
+                if not name.startswith(expected_prefix):
+                    fail("corrupt_archive", f"Unexpected member prefix in archive: {name!r}")
+                rel = name[len(expected_prefix):]
+                if not rel or rel in actual_entries:
+                    fail("corrupt_archive", f"Invalid or duplicate archive entry: {name!r}")
+                if member.isreg():
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        fail("corrupt_archive", f"Unreadable archive member: {name!r}")
+                    raw = extracted.read()
+                    actual_entries[rel] = ("regular", sha256_bytes(raw), len(raw))
+                    if rel in ("Cargo.lock", "Cargo.toml") or rel.startswith("protocol/v1/examples/"):
+                        extracted_files[rel] = raw
+                elif member.issym():
+                    target = member.linkname.encode("utf-8")
+                    actual_entries[rel] = ("symlink", sha256_bytes(target), len(target))
+                else:
+                    fail("corrupt_archive", f"Unsupported tar member type for {name!r}")
+    except tarfile.TarError as exc:
+        fail("corrupt_archive", f"Invalid tar archive: {exc}")
+
+    expected_map = {}
+    for item in expected_files:
+        rel = item.get("path_utf8")
+        if not rel or item.get("git_membership") != "tracked":
+            fail("archive_inventory_mismatch", "Source inventory contains non-tracked or non-UTF-8 entry")
+        expected_map[rel] = (item.get("kind"), item.get("sha256"), item.get("size_bytes"))
+    if actual_entries != expected_map:
+        missing = sorted(set(expected_map) - set(actual_entries))
+        extra = sorted(set(actual_entries) - set(expected_map))
+        changed = sorted(k for k in set(expected_map) & set(actual_entries) if expected_map[k] != actual_entries[k])
+        fail(
+            "archive_inventory_mismatch",
+            f"Archive contents differ from source inventory (missing={len(missing)}, extra={len(extra)}, changed={len(changed)})",
+        )
+    if "Cargo.lock" not in extracted_files or sha256_bytes(extracted_files["Cargo.lock"]) != expected_cargo_lock_sha256:
+        fail("lockfile_mismatch", "Archive Cargo.lock digest differs from build record")
+    if "Cargo.toml" not in extracted_files:
+        fail("corrupt_archive", "Archive missing Cargo.toml")
+    cargo_toml = tomllib.loads(extracted_files["Cargo.toml"].decode("utf-8"))
+    archive_version = cargo_toml.get("workspace", {}).get("package", {}).get("version")
+    if archive_version != expected_workspace_version:
+        fail("version_mismatch", f"Archive Cargo.toml version {archive_version!r} != {expected_workspace_version!r}")
+    example_caps, example_counts = validate_protocol_examples_map(extracted_files)
+    return {
+        "embedded_commit": expected_commit,
+        "file_count": len(actual_entries),
+        "example_caps": example_caps,
+        "protocol_example_counts": example_counts,
+    }
+
+
+def parse_checksum_file(path):
+    entries = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64})  ([^\s/]+)", line)
+        if not match:
+            fail("checksum_mismatch", f"Malformed checksum line in {Path(path).name}: {line!r}")
+        digest, name = match.groups()
+        if name in entries:
+            fail("checksum_mismatch", f"Duplicate checksum entry for {name} in {Path(path).name}")
+        entries[name] = digest
+    return entries
+
+
+def check_output_destination(output_dir, source_root, git_executable):
+    output_dir = Path(output_dir).absolute()
+    parent = output_dir.parent.resolve(strict=True)
+    resolved = parent / output_dir.name
+    if resolved == source_root or resolved.is_relative_to(source_root):
+        rel = str(resolved.relative_to(source_root))
+        if rel == ".":
+            fail("unsafe_output_dir", "--output-dir must not be the repository root")
+        ignored = subprocess.run(
+            [str(git_executable), "check-ignore", "--no-index", "--quiet", "--", rel],
+            cwd=source_root,
+            env=clean_env(),
+            check=False,
+        )
+        if ignored.returncode != 0:
+            fail("unsafe_output_dir", "--output-dir inside the source tree must be git-ignored")
+    return resolved
+
+
+def run_release_manifest(source_root, binary_path, git_executable, git_lfs_executable, output_path):
+    script = source_root / "scripts/release-manifest"
+    cmd = [
+        sys.executable,
+        str(script),
+        "--require-clean",
+        "--source-dir",
+        str(source_root),
+        "--binary",
+        str(binary_path),
+        "--git-executable",
+        str(git_executable),
+        "--output",
+        str(output_path),
+    ]
+    if git_lfs_executable is not None:
+        cmd.extend(["--git-lfs-executable", str(git_lfs_executable)])
+    run_cmd(cmd, cwd=source_root, env=clean_env(), code="release_manifest_failed")
+    return json.loads(Path(output_path).read_text(encoding="utf-8"))
+
+
+def snapshot_source_inventory(clean_checkout, git_executable):
+    tracked = sorted(
+        p for p in git_cmd(git_executable, clean_checkout, ["ls-files", "--cached", "-z"]).split(b"\0") if p
+    )
+    untracked = [
+        p for p in git_cmd(git_executable, clean_checkout, ["ls-files", "--others", "--exclude-standard", "-z"]).split(b"\0") if p
+    ]
+    status = git_cmd(git_executable, clean_checkout, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    if status or untracked:
+        fail("dirty_source", "Clean checkout became dirty or gained untracked files")
+    entries = []
+    for rel in tracked:
+        full = os.fsencode(clean_checkout) + b"/" + rel
+        st = os.lstat(full)
+        if stat.S_ISREG(st.st_mode):
+            digest = sha256_file(os.fsdecode(full))
+            entries.append((rel.hex(), "regular", f"{stat.S_IMODE(st.st_mode):04o}", digest, st.st_size))
+        elif stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            entries.append((rel.hex(), "symlink", f"{stat.S_IMODE(st.st_mode):04o}", sha256_bytes(target), len(target)))
+        else:
+            fail("dirty_source", f"Unsupported file type in checkout: {os.fsdecode(rel)}")
+    encoded = json.dumps(entries, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return sha256_bytes(encoded), len(entries)
+
+
+def default_cargo_build(clean_checkout, target_triple, target_dir, cargo_executable):
+    cmd = [
+        str(cargo_executable),
+        "build",
+        "--release",
+        "--locked",
+        "--target",
+        target_triple,
+        "-p",
+        "aq-git-cli",
+        "--bin",
+        "aq-git",
+    ]
+    env = dict(os.environ)
+    env["CARGO_INCREMENTAL"] = "0"
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    proc = subprocess.run(
+        cmd,
+        cwd=clean_checkout,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if proc.returncode != 0:
+        tail = proc.stdout.decode("utf-8", errors="replace")[-600:]
+        fail("build_failed", f"cargo build failed (exit {proc.returncode}): {tail}")
+    built = Path(target_dir) / target_triple / "release" / "aq-git"
+    if not built.is_file():
+        fail("build_failed", f"Expected built binary missing at {built}")
+    rustc_ver = subprocess.check_output(["rustc", "-Vv"], env=env, text=True).strip()
+    cargo_ver = subprocess.check_output([str(cargo_executable), "-V"], env=env, text=True).strip()
+    return {
+        "binary_path": built,
+        "command": cmd,
+        "provenance_kind": "locked_cargo_release_build",
+        "build_log_sha256": sha256_bytes(proc.stdout),
+        "toolchain": {"rustc_verbose": rustc_ver, "cargo": cargo_ver},
+    }
+
+
+def custom_builder_exec(clean_checkout, target_triple, target_dir, builder_executable):
+    built = Path(target_dir) / target_triple / "release" / "aq-git"
+    built.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(builder_executable), str(clean_checkout), str(built), target_triple]
+    proc = subprocess.run(
+        cmd,
+        cwd=clean_checkout,
+        env=clean_env({"CARGO_TARGET_DIR": str(target_dir)}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if proc.returncode != 0 or not built.is_file():
+        fail("build_failed", f"Custom test builder failed (exit {proc.returncode})")
+    return {
+        "binary_path": built,
+        "command": ["custom-test-builder", "--target", target_triple],
+        "provenance_kind": "custom_test_builder",
+        "build_log_sha256": sha256_bytes(proc.stdout),
+        "toolchain": {"rustc_verbose": "custom-test-builder", "cargo": "custom-test-builder"},
+    }
+
+
+def build_bundle(args):
+    source_dir = args.source_dir.resolve(strict=True)
+    git_executable = args.git_executable
+    if not git_executable.is_absolute() or not git_executable.is_file():
+        fail("invalid_arguments", "--git-executable must be an existing absolute path")
+    git_lfs_executable = args.git_lfs_executable
+    if git_lfs_executable is not None:
+        if not git_lfs_executable.is_absolute() or not git_lfs_executable.is_file():
+            fail("invalid_arguments", "--git-lfs-executable must be an existing absolute path")
+    elif not args.allow_without_git_lfs:
+        fail("invalid_client_requirements", "--git-lfs-executable is required (pass --allow-without-git-lfs only for offline driver tests)")
+
+    top = Path(git_cmd(git_executable, source_dir, ["rev-parse", "--show-toplevel"]).decode().strip()).resolve()
+    if top != source_dir:
+        fail("invalid_source", "--source-dir must be the Git working-tree root")
+    status = git_cmd(git_executable, source_dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    if status:
+        fail("dirty_source", "Refusing to build release inputs from a dirty working tree")
+    commit = git_cmd(git_executable, source_dir, ["rev-parse", "--verify", "HEAD"]).decode().strip()
+    if not COMMIT_RE.fullmatch(commit):
+        fail("invalid_source", f"HEAD did not resolve to a 40-hex SHA-1 commit: {commit!r}")
+    if args.expected_commit and commit != args.expected_commit:
+        fail("revision_mismatch", f"HEAD {commit} does not match --expected-commit {args.expected_commit}")
+
+    platform = platform_for_target(args.target)
+    output_dir = check_output_destination(args.output_dir, source_dir, git_executable)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    names = bundle_filenames(commit, platform)
+
+    with tempfile.TemporaryDirectory(prefix="aq-git-release-build-", dir="/tmp") as stage_tmp:
+        stage = Path(stage_tmp)
+        clean_checkout = stage / "clean-source"
+        git_cmd(git_executable, stage, ["clone", "--no-hardlinks", "--quiet", str(source_dir), str(clean_checkout)])
+        git_cmd(git_executable, clean_checkout, ["checkout", "--quiet", "--detach", commit])
+        clean_head = git_cmd(git_executable, clean_checkout, ["rev-parse", "--verify", "HEAD"]).decode().strip()
+        if clean_head != commit:
+            fail("revision_mismatch", "Detached clean checkout HEAD drifted")
+
+        inv_before_sha, file_count_before = snapshot_source_inventory(clean_checkout, git_executable)
+        cargo_meta = parse_cargo_metadata(clean_checkout)
+        pinned = parse_pinned_clients(clean_checkout)
+
+        # Validate Git and Git LFS versions against requirements.
+        git_version_str = run_cmd([str(git_executable), "--version"], code="invalid_client_requirements").decode("utf-8").strip()
+        git_ver = parse_version_tuple(git_version_str, "git version ")
+        if git_ver < parse_min_tuple(DEFAULT_GIT_MINIMUM):
+            fail("invalid_client_requirements", f"Observed Git {git_version_str!r} is below minimum {DEFAULT_GIT_MINIMUM}")
+        git_lfs_version_str = None
+        if git_lfs_executable is not None:
+            git_lfs_version_str = run_cmd(
+                [str(git_lfs_executable), "version"], code="invalid_client_requirements"
+            ).decode("utf-8").strip()
+            lfs_ver = parse_version_tuple(git_lfs_version_str, "git-lfs/")
+            if lfs_ver < parse_min_tuple(DEFAULT_GIT_LFS_MINIMUM):
+                fail("invalid_client_requirements", f"Observed git-lfs {git_lfs_version_str!r} is below minimum {DEFAULT_GIT_LFS_MINIMUM}")
+        if args.require_pinned_clients:
+            if pinned.get("GIT_VERSION") and git_ver != parse_min_tuple(pinned["GIT_VERSION"]):
+                fail("invalid_client_requirements", f"Observed Git {git_version_str!r} does not match pinned {pinned['GIT_VERSION']}")
+            if pinned.get("GIT_LFS_VERSION"):
+                if git_lfs_version_str is None:
+                    fail("invalid_client_requirements", "Pinned git-lfs required but not provided")
+                if parse_version_tuple(git_lfs_version_str, "git-lfs/") != parse_min_tuple(pinned["GIT_LFS_VERSION"]):
+                    fail("invalid_client_requirements", f"Observed git-lfs {git_lfs_version_str!r} does not match pinned {pinned['GIT_LFS_VERSION']}")
+
+        # Produce deterministic source archive directly from the clean checkout.
+        archive_dest = output_dir / names["archive"]
+        archive_size, archive_sha = create_deterministic_archive(clean_checkout, commit, archive_dest, git_executable)
+
+        # Build the locked executable from that exact clean checkout.
+        target_dir = args.target_dir.resolve() if args.target_dir else (stage / "target")
+        if args.test_builder is not None:
+            build_info = custom_builder_exec(clean_checkout, args.target, target_dir, args.test_builder.resolve(strict=True))
+        else:
+            cargo_exe = Path(shutil.which("cargo") or "/usr/local/bin/cargo")
+            build_info = default_cargo_build(clean_checkout, args.target, target_dir, cargo_exe)
+
+        inv_after_sha, file_count_after = snapshot_source_inventory(clean_checkout, git_executable)
+        if inv_before_sha != inv_after_sha or file_count_before != file_count_after:
+            fail("dirty_source", "Clean checkout changed during build")
+
+        binary_dest = output_dir / names["binary"]
+        built_bytes = build_info["binary_path"].read_bytes()
+        write_atomic(binary_dest, built_bytes, mode=0o755)
+        binary_sha = sha256_bytes(built_bytes)
+        binary_size = len(built_bytes)
+        elf_info = inspect_elf(binary_dest)
+
+        # Run scripts/release-manifest --require-clean on the clean checkout and built binary.
+        dev_manifest_path = stage / "development-manifest.json"
+        dev_manifest = run_release_manifest(
+            clean_checkout, binary_dest, git_executable, git_lfs_executable, dev_manifest_path
+        )
+        # Sanitize host path from embedded development manifest.
+        dev_manifest["binary"]["path"] = names["binary"]
+
+        # Verify archive matches exact inventoried source and validate protocol examples from archive.
+        archive_check = verify_archive(
+            archive_dest,
+            commit,
+            dev_manifest["source"]["files"],
+            cargo_meta["cargo_lock_sha256"],
+            cargo_meta["workspace_version"],
+            git_executable=git_executable,
+        )
+
+        # Probe built binary identity, capabilities, and lfs.probe.
+        cli_version, caps_result, lfs_probe = probe_cli_binary(
+            binary_dest,
+            git_executable,
+            git_lfs_executable,
+            cargo_meta["workspace_version"],
+            require_lfs_probe=not args.allow_without_git_lfs,
+        )
+        caps_check = validate_capabilities_against_contract(
+            caps_result,
+            archive_check["example_caps"],
+            lfs_probe,
+            git_minimum=DEFAULT_GIT_MINIMUM,
+            git_lfs_minimum=DEFAULT_GIT_LFS_MINIMUM,
+            require_lfs_probe=not args.allow_without_git_lfs,
+        )
+
+        # Run live disposable scenarios against the built binary.
+        if args.skip_live_scenarios:
+            scenario_outcomes = {"status": "skipped_by_flag"}
+        else:
+            scenario_outcomes = run_live_scenarios(binary_dest, git_executable, git_lfs_executable)
+
+        generated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        ci_meta = None
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            ci_meta = {
+                "provider": "github_actions",
+                "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+                "workflow": os.environ.get("GITHUB_WORKFLOW", ""),
+                "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                "ref": os.environ.get("GITHUB_REF", ""),
+                "sha": os.environ.get("GITHUB_SHA", ""),
+                "event_name": os.environ.get("GITHUB_EVENT_NAME", ""),
+                "runner_os": os.environ.get("RUNNER_OS", ""),
+                "runner_arch": os.environ.get("RUNNER_ARCH", ""),
+            }
+        is_protected_main_ci = bool(
+            ci_meta
+            and ci_meta.get("event_name") == "push"
+            and ci_meta.get("ref") == "refs/heads/main"
+            and ci_meta.get("sha") == commit
+        )
+
+        requirements = {
+            "rust_toolchain_selected": cargo_meta["rust_toolchain_selected"],
+            "rust_minimum": cargo_meta["rust_minimum"],
+            "git_minimum": DEFAULT_GIT_MINIMUM,
+            "git_observed": git_version_str,
+            "git_pinned_ci": pinned.get("GIT_VERSION"),
+            "git_pinned_ci_sha256": pinned.get("GIT_SHA256"),
+            "git_lfs_minimum": DEFAULT_GIT_LFS_MINIMUM,
+            "git_lfs_observed": git_lfs_version_str,
+            "git_lfs_pinned_ci": pinned.get("GIT_LFS_VERSION"),
+            "git_lfs_pinned_ci_sha256": pinned.get("GIT_LFS_SHA256"),
+            "git_behavior_probes_required": True,
+            "platforms": ["Linux", "Linux containers", "WSL2 Linux filesystem"],
+            "maximum_required_glibc": elf_info["maximum_required_glibc"],
+            "state_filesystem": "local filesystem with advisory locks, atomic rename, file/directory fsync",
+            "unsupported": ["native Windows", "native macOS", "NFS state", "SMB state"],
+        }
+
+        capability_manifest = {
+            "capability_manifest_version": RELEASE_BUNDLE_VERSION,
+            "generated_at": generated_at,
+            "package": "aq-git",
+            "workspace_version": cargo_meta["workspace_version"],
+            "cli_version": cli_version,
+            "source_revision": commit,
+            "protocol_version": caps_result["protocol_version"],
+            "state_format_version": caps_result["state_format_version"],
+            "artifact_format_version": caps_result.get("artifact_format_version", 1),
+            "binary_name": names["binary"],
+            "binary_sha256": binary_sha,
+            "source_archive_name": names["archive"],
+            "source_archive_sha256": archive_sha,
+            "source_inventory_sha256": dev_manifest["source"]["inventory_sha256"],
+            "requirements": requirements,
+            "capabilities": caps_result,
+            "lfs_probe": lfs_probe,
+            "required_capabilities_verified": caps_check,
+        }
+        check_sanitized(capability_manifest, names["capabilities"])
+        caps_bytes = canonical_json(capability_manifest).encode("utf-8")
+        caps_dest = output_dir / names["capabilities"]
+        write_atomic(caps_dest, caps_bytes, mode=0o644)
+        caps_sha = sha256_bytes(caps_bytes)
+
+        repo_slug = (ci_meta or {}).get("repository") or "ElectricJack/aq-git"
+        artifact_name = f"aq-git-release-{commit}"
+        reproducible_commands = [
+            f"sha256sum -c {names['checksums']}",
+            f"scripts/release-bundle verify --bundle-dir <BUNDLE_DIR> --expected-commit {commit} --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs --probe-binary",
+            f"git archive --format=tar --prefix=aq-git-{commit}/ {commit} | gzip -n > {names['archive']}",
+            f"cargo build --release --locked --target {args.target} -p aq-git-cli --bin aq-git",
+        ]
+        consumer_retrieval = {
+            "repository": repo_slug,
+            "commit": commit,
+            "artifact_name": artifact_name,
+            "retrieval_policy": "immutable_commit_pinned_authenticated_only",
+            "forbid_moving_tags": True,
+            "forbid_unauthenticated_downloads": True,
+            "authenticated_ci_download": (
+                f"gh run download {ci_meta['run_id']} --repo {repo_slug} --name {artifact_name} --dir <BUNDLE_DIR>"
+                if is_protected_main_ci and ci_meta.get("run_id")
+                else f"gh run download <PROTECTED_MAIN_RUN_ID> --repo {repo_slug} --name {artifact_name} --dir <BUNDLE_DIR>"
+            ),
+            "reproducible_source_commands": reproducible_commands,
+        }
+
+        build_record = {
+            "build_record_version": 2,
+            "release_bundle_version": RELEASE_BUNDLE_VERSION,
+            "generated_at": generated_at,
+            "package": "aq-git",
+            "workspace_version": cargo_meta["workspace_version"],
+            "source_revision": commit,
+            "source_ref": "refs/heads/main" if is_protected_main_ci else "detached",
+            "artifact_status": "ci_protected_main_verified" if is_protected_main_ci else "local_verified_unreleased",
+            "target_triple": args.target,
+            "platform": platform,
+            "source_inventory_sha256": dev_manifest["source"]["inventory_sha256"],
+            "cargo_lock_sha256": cargo_meta["cargo_lock_sha256"],
+            "dependency_inventory": cargo_meta["dependency_inventory"],
+            "archive": {
+                "name": names["archive"],
+                "sha256": archive_sha,
+                "size_bytes": archive_size,
+                "format": f"git archive --format=tar --prefix=aq-git-{commit}/ {commit} | gzip -n",
+                "embedded_commit_verified": archive_check["embedded_commit"],
+                "file_count": archive_check["file_count"],
+            },
+            "binary": {
+                "name": names["binary"],
+                "sha256": binary_sha,
+                "size_bytes": binary_size,
+                "target_triple": args.target,
+                "cli_version": cli_version,
+                "format": elf_info["format"],
+                "is_elf": elf_info["is_elf"],
+                "maximum_required_glibc": elf_info["maximum_required_glibc"],
+            },
+            "capability_manifest": {
+                "name": names["capabilities"],
+                "sha256": caps_sha,
+                "size_bytes": len(caps_bytes),
+            },
+            "build_provenance": {
+                "kind": build_info["provenance_kind"],
+                "binary_source_binding": "observed_same_process_clean_checkout_build",
+                "source_tree_verified_clean_before_and_after_build": True,
+                "source_inventory_before_sha256": inv_before_sha,
+                "source_inventory_after_sha256": inv_after_sha,
+                "command": build_info["command"],
+                "build_log_sha256": build_info["build_log_sha256"],
+                "toolchain": build_info["toolchain"],
+                "ci": ci_meta,
+            },
+            "requirements": requirements,
+            "verification": {
+                "cli_identity": {"status": "passed", "cli_version": cli_version},
+                "protocol_examples": {"status": "passed", "counts": archive_check["protocol_example_counts"]},
+                "capabilities_match": {"status": "passed", **caps_check},
+                "archive_integrity": {
+                    "status": "passed",
+                    "embedded_commit": archive_check["embedded_commit"],
+                    "file_count": archive_check["file_count"],
+                },
+                "scenarios": scenario_outcomes,
+            },
+            "consumer_retrieval": consumer_retrieval,
+            "development_manifest": dev_manifest,
+            "acceptance": dev_manifest["acceptance"],
+        }
+        check_sanitized(build_record, names["build_record"])
+        record_bytes = canonical_json(build_record).encode("utf-8")
+        record_dest = output_dir / names["build_record"]
+        write_atomic(record_dest, record_bytes, mode=0o644)
+        record_sha = sha256_bytes(record_bytes)
+
+        asset_digests = [
+            (names["archive"], archive_sha),
+            (names["binary"], binary_sha),
+            (names["capabilities"], caps_sha),
+            (names["build_record"], record_sha),
+        ]
+        for asset_name, asset_sha in asset_digests:
+            write_atomic(output_dir / f"{asset_name}.sha256", f"{asset_sha}  {asset_name}\n".encode("utf-8"), mode=0o644)
+        checksums_text = "".join(f"{digest}  {name}\n" for name, digest in sorted(asset_digests))
+        write_atomic(output_dir / names["checksums"], checksums_text.encode("utf-8"), mode=0o644)
+
+        summary = {
+            "verification_summary_version": RELEASE_BUNDLE_VERSION,
+            "generated_at": generated_at,
+            "status": "verified",
+            "package": "aq-git",
+            "workspace_version": cargo_meta["workspace_version"],
+            "cli_version": cli_version,
+            "source_revision": commit,
+            "artifact_status": build_record["artifact_status"],
+            "digests": {
+                names["archive"]: archive_sha,
+                names["binary"]: binary_sha,
+                names["capabilities"]: caps_sha,
+                names["build_record"]: record_sha,
+                names["checksums"]: sha256_bytes(checksums_text.encode("utf-8")),
+            },
+            "requirements": {
+                "rust_toolchain_selected": requirements["rust_toolchain_selected"],
+                "rust_minimum": requirements["rust_minimum"],
+                "git_minimum": requirements["git_minimum"],
+                "git_observed": requirements["git_observed"],
+                "git_lfs_minimum": requirements["git_lfs_minimum"],
+                "git_lfs_observed": requirements["git_lfs_observed"],
+                "maximum_required_glibc": requirements["maximum_required_glibc"],
+            },
+            "verification": build_record["verification"],
+            "consumer_retrieval": consumer_retrieval,
+        }
+        check_sanitized(summary, names["summary"])
+        write_atomic(output_dir / names["summary"], canonical_json(summary).encode("utf-8"), mode=0o644)
+
+    # Self-verify the assembled bundle before succeeding.
+    verify_args = argparse.Namespace(
+        bundle_dir=output_dir,
+        expected_commit=commit,
+        target=args.target,
+        expected_git_minimum=DEFAULT_GIT_MINIMUM,
+        expected_git_lfs_minimum=DEFAULT_GIT_LFS_MINIMUM,
+        git_executable=git_executable,
+        git_lfs_executable=git_lfs_executable,
+        probe_binary=True,
+        allow_test_provenance=(args.test_builder is not None),
+        allow_without_git_lfs=args.allow_without_git_lfs,
+    )
+    verify_bundle(verify_args)
+    return summary
+
+
+def verify_bundle(args):
+    commit = args.expected_commit
+    if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
+        fail(
+            "invalid_expected_commit",
+            f"--expected-commit must be a 40-hex immutable commit SHA, never a moving tag: {commit!r}",
+        )
+    bundle_dir = Path(args.bundle_dir).resolve(strict=True)
+    if not bundle_dir.is_dir():
+        fail("missing_bundle_file", f"Bundle directory not found: {bundle_dir}")
+    platform = platform_for_target(args.target)
+    names = bundle_filenames(commit, platform)
+
+    # Reject stale/extra aq-git-<other_commit>-* files in the bundle directory.
+    expected_prefix = f"aq-git-{commit}-"
+    for entry in sorted(bundle_dir.iterdir()):
+        if entry.name.startswith("aq-git-") and not entry.name.startswith(expected_prefix):
+            fail("stale_file", f"Unexpected stale or mismatched revision file in bundle: {entry.name}")
+
+    core_assets = [names["archive"], names["binary"], names["capabilities"], names["build_record"]]
+    required_files = core_assets + [f"{name}.sha256" for name in core_assets] + [names["checksums"], names["summary"]]
+    for filename in required_files:
+        path = bundle_dir / filename
+        if not path.exists() or path.is_symlink() or not path.is_file():
+            fail("missing_bundle_file", f"Required bundle file missing or symlinked: {filename}")
+
+    # Verify SHA256SUMS and individual .sha256 sidecars against actual files.
+    combined_sums = parse_checksum_file(bundle_dir / names["checksums"])
+    if set(combined_sums.keys()) != set(core_assets):
+        fail("checksum_mismatch", "SHA256SUMS must cover the exact four core bundle artifacts")
+    actual_digests = {}
+    for asset in core_assets:
+        actual = sha256_file(bundle_dir / asset)
+        actual_digests[asset] = actual
+        if combined_sums[asset] != actual:
+            fail("checksum_mismatch", f"SHA256SUMS digest mismatch for {asset}")
+        sidecar = parse_checksum_file(bundle_dir / f"{asset}.sha256")
+        if sidecar != {asset: actual}:
+            fail("checksum_mismatch", f"Sidecar checksum mismatch for {asset}.sha256")
+
+    # Verify executable permissions on binary.
+    binary_path = bundle_dir / names["binary"]
+    if (binary_path.stat().st_mode & 0o111) == 0:
+        fail("binary_mismatch", f"Bundle binary is not executable: {names['binary']}")
+
+    # Parse JSON manifests and check sanitization.
+    try:
+        cap_manifest = json.loads((bundle_dir / names["capabilities"]).read_text(encoding="utf-8"))
+        build_record = json.loads((bundle_dir / names["build_record"]).read_text(encoding="utf-8"))
+        summary = json.loads((bundle_dir / names["summary"]).read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        fail("corrupt_manifest", f"Failed to parse bundle JSON manifest: {exc}")
+    check_sanitized(cap_manifest, names["capabilities"])
+    check_sanitized(build_record, names["build_record"])
+    check_sanitized(summary, names["summary"])
+
+    # Reject hash-only development manifests masquerading as a build record.
+    if build_record.get("status") == "development_not_certified" or "build_provenance" not in build_record:
+        fail("missing_source_binding", "Hash-only development manifest is insufficient; build_provenance is required")
+    if build_record.get("source_revision") != commit or cap_manifest.get("source_revision") != commit or summary.get("source_revision") != commit:
+        fail("revision_mismatch", "Manifest source_revision does not match --expected-commit")
+
+    # Verify source-to-binary build provenance binding.
+    prov = build_record.get("build_provenance")
+    if not isinstance(prov, dict):
+        fail("missing_source_binding", "build_provenance must be an object")
+    if prov.get("binary_source_binding") != "observed_same_process_clean_checkout_build":
+        fail("missing_source_binding", f"Unexpected binary_source_binding: {prov.get('binary_source_binding')!r}")
+    if prov.get("source_tree_verified_clean_before_and_after_build") is not True:
+        fail("missing_source_binding", "Build provenance did not verify clean source before and after build")
+    before_sha = prov.get("source_inventory_before_sha256")
+    after_sha = prov.get("source_inventory_after_sha256")
+    if not (isinstance(before_sha, str) and SHA256_RE.fullmatch(before_sha) and before_sha == after_sha):
+        fail("missing_source_binding", "Source inventory changed or missing across build")
+    if not isinstance(prov.get("build_log_sha256"), str) or not SHA256_RE.fullmatch(prov["build_log_sha256"]):
+        fail("missing_source_binding", "Missing or malformed build_log_sha256")
+    if not args.allow_test_provenance:
+        if prov.get("kind") != "locked_cargo_release_build":
+            fail("untrusted_provenance", f"Build provenance kind {prov.get('kind')!r} is not locked_cargo_release_build")
+        if build_record.get("binary", {}).get("is_elf") is not True:
+            fail("binary_mismatch", "Locked Linux release binary must be an ELF executable")
+
+    # Cross-check digests across build_record, capability_manifest, development_manifest, and summary.
+    dev_manifest = build_record.get("development_manifest")
+    if not isinstance(dev_manifest, dict):
+        fail("missing_source_binding", "Build record missing embedded development_manifest")
+    dev_source = dev_manifest.get("source")
+    if not isinstance(dev_source, dict) or dev_source.get("state") != "clean" or dev_source.get("head_oid") != commit:
+        fail("dirty_source", "Embedded development_manifest source is not clean at expected commit")
+    entries = dev_source.get("files")
+    if not isinstance(entries, list) or not entries:
+        fail("dirty_source", "Embedded development_manifest missing source file inventory")
+    canonical_entries = json.dumps(entries, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    if sha256_bytes(canonical_entries) != dev_source.get("inventory_sha256"):
+        fail("archive_inventory_mismatch", "Embedded source inventory SHA-256 does not match files list")
+    inv_sha = dev_source["inventory_sha256"]
+
+    if (
+        build_record.get("source_inventory_sha256") != inv_sha
+        or cap_manifest.get("source_inventory_sha256") != inv_sha
+    ):
+        fail("archive_inventory_mismatch", "Source inventory digest mismatch across manifests")
+    if (
+        build_record.get("archive", {}).get("sha256") != actual_digests[names["archive"]]
+        or cap_manifest.get("source_archive_sha256") != actual_digests[names["archive"]]
+        or summary.get("digests", {}).get(names["archive"]) != actual_digests[names["archive"]]
+    ):
+        fail("checksum_mismatch", "Source archive digest mismatch across manifests")
+    if (
+        build_record.get("binary", {}).get("sha256") != actual_digests[names["binary"]]
+        or cap_manifest.get("binary_sha256") != actual_digests[names["binary"]]
+        or dev_manifest.get("binary", {}).get("sha256") != actual_digests[names["binary"]]
+        or summary.get("digests", {}).get(names["binary"]) != actual_digests[names["binary"]]
+    ):
+        fail("binary_mismatch", "Binary digest mismatch across manifests")
+    if (
+        build_record.get("capability_manifest", {}).get("sha256") != actual_digests[names["capabilities"]]
+        or summary.get("digests", {}).get(names["capabilities"]) != actual_digests[names["capabilities"]]
+        or summary.get("digests", {}).get(names["build_record"]) != actual_digests[names["build_record"]]
+    ):
+        fail("checksum_mismatch", "Manifest digest mismatch across bundle records")
+
+    # Verify consumer retrieval policy forbids moving tags and unauthenticated downloads.
+    retrieval = build_record.get("consumer_retrieval")
+    if (
+        not isinstance(retrieval, dict)
+        or retrieval.get("commit") != commit
+        or retrieval.get("forbid_moving_tags") is not True
+        or retrieval.get("forbid_unauthenticated_downloads") is not True
+    ):
+        fail("invalid_consumer_retrieval", "Build record missing immutable commit-pinned retrieval policy")
+
+    # Verify archive integrity, embedded commit, file inventory, Cargo.lock, and protocol examples.
+    archive_check = verify_archive(
+        bundle_dir / names["archive"],
+        commit,
+        entries,
+        build_record.get("cargo_lock_sha256"),
+        build_record.get("workspace_version"),
+        git_executable=args.git_executable,
+    )
+
+    # Verify client version requirements recorded in manifests.
+    reqs = cap_manifest.get("requirements")
+    if not isinstance(reqs, dict) or reqs != build_record.get("requirements"):
+        fail("invalid_client_requirements", "Requirements missing or inconsistent between manifests")
+    git_obs = reqs.get("git_observed", "")
+    if parse_version_tuple(git_obs, "git version ") < parse_min_tuple(args.expected_git_minimum):
+        fail("invalid_client_requirements", f"Recorded Git version {git_obs!r} below {args.expected_git_minimum}")
+    if not args.allow_without_git_lfs:
+        lfs_obs = reqs.get("git_lfs_observed", "")
+        if parse_version_tuple(lfs_obs, "git-lfs/") < parse_min_tuple(args.expected_git_lfs_minimum):
+            fail("invalid_client_requirements", f"Recorded git-lfs version {lfs_obs!r} below {args.expected_git_lfs_minimum}")
+
+    # Verify recorded capabilities against the required set and protocol example inside the archive.
+    caps_check = validate_capabilities_against_contract(
+        cap_manifest.get("capabilities"),
+        archive_check["example_caps"],
+        cap_manifest.get("lfs_probe"),
+        git_minimum=args.expected_git_minimum,
+        git_lfs_minimum=args.expected_git_lfs_minimum,
+        require_lfs_probe=not args.allow_without_git_lfs,
+    )
+
+    # Optionally execute the bundle binary to verify live CLI identity, capabilities, and lfs.probe match.
+    live_probe = None
+    if args.probe_binary:
+        if args.git_executable is None:
+            fail("invalid_arguments", "--probe-binary requires --git-executable")
+        cli_version, live_caps, live_lfs_probe = probe_cli_binary(
+            binary_path,
+            args.git_executable,
+            args.git_lfs_executable,
+            build_record["workspace_version"],
+            require_lfs_probe=not args.allow_without_git_lfs,
+        )
+        if cli_version != cap_manifest.get("cli_version") or cli_version != build_record["binary"].get("cli_version"):
+            fail("cli_identity_mismatch", f"Live CLI version {cli_version!r} differs from manifest")
+        validate_capabilities_against_contract(
+            live_caps,
+            archive_check["example_caps"],
+            live_lfs_probe,
+            git_minimum=args.expected_git_minimum,
+            git_lfs_minimum=args.expected_git_lfs_minimum,
+            require_lfs_probe=not args.allow_without_git_lfs,
+        )
+        # Ensure live capabilities agree with manifest on all stable contract fields.
+        if sorted(live_caps.get("operations", [])) != sorted(cap_manifest["capabilities"].get("operations", [])):
+            fail("capability_mismatch", "Live binary operations differ from capability manifest")
+        for key in ("direct_submodules", "gitlink_protection", "historical_child_retention", "checkpoint_author", "feature_profiles", "lfs"):
+            if live_caps.get("git", {}).get(key) != cap_manifest["capabilities"].get("git", {}).get(key):
+                fail("capability_mismatch", f"Live binary git.{key} differs from capability manifest")
+        live_probe = {"cli_version": cli_version, "lfs_probe": live_lfs_probe}
+
+    return {
+        "status": "verified",
+        "source_revision": commit,
+        "workspace_version": build_record["workspace_version"],
+        "archive_sha256": actual_digests[names["archive"]],
+        "binary_sha256": actual_digests[names["binary"]],
+        "capability_manifest_sha256": actual_digests[names["capabilities"]],
+        "build_record_sha256": actual_digests[names["build_record"]],
+        "archive_files_verified": archive_check["file_count"],
+        "protocol_example_counts": archive_check["protocol_example_counts"],
+        "capabilities_verified": caps_check,
+        "live_probe": live_probe,
+    }
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_build = sub.add_parser("build", help="Assemble and verify immutable release inputs from a clean checkout")
+    p_build.add_argument("--source-dir", type=Path, default=Path(__file__).resolve().parent.parent)
+    p_build.add_argument("--output-dir", type=Path, required=True)
+    p_build.add_argument("--git-executable", type=Path, required=True)
+    p_build.add_argument("--git-lfs-executable", type=Path)
+    p_build.add_argument("--target", default=DEFAULT_TARGET_TRIPLE)
+    p_build.add_argument("--target-dir", type=Path, help="Isolated Cargo target dir (recommended under /tmp or RUNNER_TEMP)")
+    p_build.add_argument("--expected-commit", help="Optional 40-hex commit SHA HEAD must match")
+    p_build.add_argument("--require-pinned-clients", action="store_true",
+                         help="Require Git and git-lfs versions to match .github/actions/setup-git-clients/action.yml")
+    p_build.add_argument("--allow-without-git-lfs", action="store_true",
+                         help="Permit driver testing when official git-lfs is unavailable")
+    p_build.add_argument("--skip-live-scenarios", action="store_true",
+                         help="Skip live disposable scenario execution (for unit tests only)")
+    p_build.add_argument("--test-builder", type=Path, help=argparse.SUPPRESS)
+
+    p_verify = sub.add_parser("verify", help="Verify an immutable release bundle against an exact commit SHA")
+    p_verify.add_argument("--bundle-dir", type=Path, required=True)
+    p_verify.add_argument("--expected-commit", required=True, help="Exact 40-hex commit SHA (moving tags are rejected)")
+    p_verify.add_argument("--target", default=DEFAULT_TARGET_TRIPLE)
+    p_verify.add_argument("--expected-git-minimum", default=DEFAULT_GIT_MINIMUM)
+    p_verify.add_argument("--expected-git-lfs-minimum", default=DEFAULT_GIT_LFS_MINIMUM)
+    p_verify.add_argument("--git-executable", type=Path, help="Absolute git path for tar commit check and --probe-binary")
+    p_verify.add_argument("--git-lfs-executable", type=Path, help="Absolute git-lfs path for --probe-binary")
+    p_verify.add_argument("--probe-binary", action="store_true", help="Run the bundle binary to verify live CLI identity and capabilities")
+    p_verify.add_argument("--allow-test-provenance", action="store_true", help=argparse.SUPPRESS)
+    p_verify.add_argument("--allow-without-git-lfs", action="store_true",
+                          help="Permit verification of bundles built without git-lfs (offline driver tests only)")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = build_bundle(args) if args.subcommand == "build" else verify_bundle(args)
+    except BundleError as error:
+        print(json.dumps({"status": "failed", "error": error.code, "message": error.message}, sort_keys=True), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, tomllib.TOMLDecodeError) as error:
+        print(json.dumps({"status": "failed", "error": "unexpected_error", "message": str(error)}, sort_keys=True), file=sys.stderr)
+        return 1
+    print(canonical_json(result), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
