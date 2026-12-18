@@ -245,6 +245,7 @@ mod tests {
             base: "a".repeat(40),
             task_ref: "refs/heads/aq/task-1".into(),
             try_ref: None,
+            retained_refs: Vec::new(),
             max_push_bytes: 1000,
             operation: "0b0f1c2e-3a4b-4c5d-8e9f-a0b1c2d3e4f5".into(),
         }

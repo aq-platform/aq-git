@@ -108,6 +108,9 @@ pub struct Grant {
     /// create or force-update, when aq-server grants one.
     #[serde(default)]
     pub try_ref: Option<String>,
+    /// Exact retained handles from the trusted server, for upload-pack only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_refs: Vec<String>,
     pub max_push_bytes: u64,
     /// Identifies the request or the retained source operation.
     pub operation: String,
@@ -154,6 +157,14 @@ impl Grant {
                 return Err(bad(format!("AQ-Try-Ref must be {TRY_PREFIX}<uuid>")));
             }
         };
+        let mut retained_refs = Vec::new();
+        if let Some(list) = get("aq-retained-refs")? {
+            for id in list.split(',') {
+                aq_git_protocol::validate_id(id)
+                    .map_err(|_| bad("AQ-Retained-Refs requires canonical UUIDs".into()))?;
+                retained_refs.push(id.to_owned());
+            }
+        }
         let max_push_bytes = need("aq-max-push-bytes")?
             .parse::<u64>()
             .ok()
@@ -167,6 +178,7 @@ impl Grant {
             base: base.into(),
             task_ref: task_ref.into(),
             try_ref,
+            retained_refs,
             max_push_bytes,
             operation: operation.into(),
         })
@@ -286,6 +298,16 @@ mod tests {
         assert_eq!(grant.try_ref, None);
     }
     const ATTEMPT: &str = "5e3c2b1a-9d8e-4f7a-b6c5-d4e3f2a1b0c9";
+    #[test]
+    fn retained_handles_are_exact_and_cannot_inject_ref_patterns() {
+        for bad in ["", "*", "../foo", "refs/heads/main", &format!("{ATTEMPT},")] {
+            assert!(Grant::from_headers(&headers(&[("aq-retained-refs", bad)])).is_err());
+        }
+        let pair = [("aq-retained-refs", ATTEMPT); 2];
+        assert!(Grant::from_headers(&headers(&pair)).is_err());
+        let grant = Grant::from_headers(&headers(&pair[..1])).unwrap();
+        assert_eq!(grant.retained_refs, [ATTEMPT]);
+    }
     #[test]
     fn grant_parses_a_valid_try_ref() {
         let value = format!("{TRY_PREFIX}{ATTEMPT}");

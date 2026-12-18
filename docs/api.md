@@ -172,10 +172,11 @@ The central bare repository serves standard Git fetch and push. The branch ref r
 | `AQ-Base` | 40-hex commit the task started from; validated for shape, not enforced |
 | `AQ-Task-Ref` | `refs/heads/aq/<task-id>`, the task branch a push may update |
 | `AQ-Try-Ref` | optional, at most once: `refs/heads/aq-try/<attempt-id>` (canonical UUID), the attempt's try ref a push may also create or force-update; any other value is `invalid_grant` |
+| `AQ-Retained-Refs` | optional comma-separated canonical UUIDs of active branch retention handles on this repository binding, supplied by the trusted server for upload-pack |
 | `AQ-Max-Push-Bytes` | largest accepted push (decoded request body and Git `receive.maxInputSize`) |
 | `AQ-Operation` | operation UUID identifying the request |
 
-The source exchange below adds attempt and binding headers. The standard Git routes are `GET /<repository>/info/refs?service=git-upload-pack|git-receive-pack`, `POST /<repository>/git-upload-pack`, `POST /<repository>/git-receive-pack`. They run `git upload-pack` / `git receive-pack --stateless-rpc` on the repository and advertise `refs/heads/main`, every `refs/heads/aq/*` task branch and every `refs/heads/aq-try/*` try ref; all other refs are hidden.
+The source exchange below adds attempt and binding headers. The standard Git routes are `GET /<repository>/info/refs?service=git-upload-pack|git-receive-pack`, `POST /<repository>/git-upload-pack`, `POST /<repository>/git-receive-pack`. They run `git upload-pack` / `git receive-pack --stateless-rpc` on the repository and advertise `refs/heads/main`, every `refs/heads/aq/*` task branch and every `refs/heads/aq-try/*` try ref. Only upload-pack also advertises the exact `refs/aq-git/retained/<handle>` entries authorized by the server for this request. All other refs stay hidden.
 
 `refs/heads/main` is a real branch of the repository: `repo.sync` and `repo.retain_ref` point it at the synced head of the remote's `refs/heads/main` (when `refs/heads/main` is in the binding's `allowed_refs`). A sync that started before the one that last moved it does not move it back.
 
