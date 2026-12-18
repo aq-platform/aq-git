@@ -310,7 +310,7 @@ def offline_exchange(f):
             except AssertionError as error:
                 failures.append(str(error))
         assert not failures, failures
-        inspected, _ = metadata["inspect"]
+        inspected, inspect_bytes = metadata["inspect"]
         manifest, raw = metadata["lfs-manifest"]
         assert inspected["repository_identity"] == "parent"
         links = inspected["submodules"]["entries"]
@@ -322,6 +322,7 @@ def offline_exchange(f):
             return oid(f.git(pool, "rev-parse", f"{p}:{path}").decode().strip())
 
         assert inspected["submodules"]["gitmodules_blob"] == object_at(".gitmodules")
+        assert f.metadata(parent_repo, base, "inspect", p, retained)[1] == inspect_bytes
         assert f.metadata(parent_repo, base, "lfs-manifest", p, retained)[1] == raw
         f.verify_manifest_peer(parent_repo, base, p, retained, "parent", raw)
         inventory = inspected["lfs_inventory"]
@@ -333,7 +334,8 @@ def offline_exchange(f):
         }]
         assert manifest["objects"] == [{"sha256": digest, "size": len(asset)}]
         assert manifest["totals"] == {"entries": 1, "unique_objects": 1, "unique_bytes": len(asset)}
-        assert manifest["tree"] == oid(f.git(pool, "rev-parse", f"{p}^{{tree}}").decode().strip())
+        expected_tree = oid(f.git(pool, "rev-parse", f"{p}^{{tree}}").decode().strip())
+        assert inspected["tree"] == manifest["tree"] == expected_tree
         canonical = {k: v for k, v in inventory.items() if k != "inventory_sha256"}
         assert inventory["inventory_sha256"] == sha256(
             json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
