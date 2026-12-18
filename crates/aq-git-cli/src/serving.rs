@@ -19,6 +19,12 @@ pub(super) fn run_server(
         args.git_lfs_executable,
         args.credential_profiles,
     )?;
+    if let Err(error) = service.index_pending_imports() {
+        eprintln!(
+            "{}",
+            json!({"event":"pending_import_index_failed","error_code":error.code})
+        );
+    }
     let service = Arc::new(service);
     let runtime_dir = std::path::Path::new(RUNTIME_DIR);
     let git_http = args

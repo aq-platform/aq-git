@@ -45,15 +45,14 @@ fn local_creator(record: &RetentionRecord, creation: &OperationRecord) -> bool {
     pending && creating
 }
 
-fn pending_import(record: &RetentionRecord, handle: &str, creation: &OperationRecord) -> bool {
-    let importing = creation.status == OperationStatus::Pending
-        && creation.payload["operation"] == "artifact.import";
-    let matches = creation.payload["repository_id"] == record.repository_id
-        && creation.metadata["transfer_id"] == handle;
-    importing && matches
-}
-
 impl RepositoryService {
+    /// Prepare the pending-import lookup before accepting long-running service traffic.
+    /// The journal remains authoritative and the lookup is rebuilt after restart.
+    pub fn index_pending_imports(&self) -> Result<()> {
+        self.root
+            .index_pending_imports(|| self.record_ids("operations"))
+    }
+
     pub(crate) fn pin(&self, pin: Pin<'_>) -> Result<()> {
         self.pin_with_lfs(pin, None)
     }
@@ -323,16 +322,25 @@ impl RepositoryService {
         record: &RetentionRecord,
         release: &HandleRelease<'_>,
     ) -> Result<Vec<OperationRecord>> {
+        let repository = record.repository_id.as_str();
+        let ids = match self.root.pending_import_ids(repository, release.handle)? {
+            Some(ids) => ids,
+            None => self.record_ids("operations")?,
+        };
         let mut creators = Vec::new();
-        for id in self.record_ids("operations")? {
+        for id in ids {
             if id == release.operation || id == release.handle {
                 continue;
             }
-            creators.extend(
-                self.root
-                    .operation(&id)?
-                    .filter(|creation| pending_import(record, release.handle, creation)),
-            );
+            if crate::git::remaining_deadline().is_some_and(|remaining| remaining.is_zero()) {
+                return Err(Error::new(
+                    "deadline_exceeded",
+                    "request deadline expired looking up pending imports",
+                ));
+            }
+            creators.extend(self.root.operation(&id)?.filter(|creation| {
+                creation.pending_import() == Some((repository, release.handle))
+            }));
         }
         Ok(creators)
     }

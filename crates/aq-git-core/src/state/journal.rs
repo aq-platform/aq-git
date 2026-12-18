@@ -3,6 +3,10 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::Mutex,
+};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationStatus {
@@ -25,6 +29,26 @@ pub struct OperationRecord {
     pub metadata: Value,
     pub created_at: String,
     pub updated_at: String,
+}
+type TransferKey = (String, String);
+pub(crate) type PendingImports = BTreeMap<TransferKey, BTreeSet<String>>;
+
+impl OperationRecord {
+    pub(crate) fn pending_import(&self) -> Option<(&str, &str)> {
+        if self.status != OperationStatus::Pending || self.payload["operation"] != "artifact.import"
+        {
+            return None;
+        }
+        Some((
+            self.payload["repository_id"].as_str()?,
+            self.metadata["transfer_id"].as_str()?,
+        ))
+    }
+
+    fn pending_import_key(&self) -> Option<TransferKey> {
+        self.pending_import()
+            .map(|(repository, transfer)| (repository.into(), transfer.into()))
+    }
 }
 pub(crate) fn safe_id(id: &str) -> Result<()> {
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
@@ -59,6 +83,42 @@ impl StateRoot {
         }
         Ok(record)
     }
+    pub(crate) fn index_pending_imports(
+        &self,
+        operation_ids: impl FnOnce() -> Result<Vec<String>>,
+    ) -> Result<()> {
+        // Serialize the initial snapshot with journal writers on this state root.
+        let _guard = crate::git::lock_with_deadline(&self.inner.mutex)?;
+        if self.inner.pending_imports.get().is_some() {
+            return Ok(());
+        }
+        let mut index = PendingImports::new();
+        for id in operation_ids()? {
+            if let Some(record) = self.operation(&id)?
+                && let Some(key) = record.pending_import_key()
+            {
+                index.entry(key).or_default().insert(id);
+            }
+        }
+        self.inner.pending_imports.get_or_init(|| Mutex::new(index));
+        Ok(())
+    }
+
+    pub(crate) fn pending_import_ids(
+        &self,
+        repository: &str,
+        transfer: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let Some(index) = self.inner.pending_imports.get() else {
+            return Ok(None);
+        };
+        let key = (repository.into(), transfer.into());
+        let index = crate::git::lock_with_deadline(index)?;
+        Ok(Some(
+            index.get(&key).into_iter().flatten().cloned().collect(),
+        ))
+    }
+
     pub fn begin_operation(&self, id: &str, payload: &Value) -> Result<OperationRecord> {
         safe_id(id)?;
         let _guard = crate::git::lock_with_deadline(&self.inner.mutex)?;
@@ -157,10 +217,34 @@ impl StateRoot {
                 "operation already terminal",
             ));
         }
+        let previous = record.pending_import_key();
         record.generation += 1;
         update(&mut record);
         record.updated_at = chrono::Utc::now().to_rfc3339();
+        let next = record.pending_import_key();
+
+        let mut index = self
+            .inner
+            .pending_imports
+            .get()
+            .filter(|_| previous != next)
+            .map(crate::git::lock_with_deadline)
+            .transpose()?;
+        // An errored journal write may already have installed the new record. Add
+        // its entry before the write and prune the old entry only after success.
+        // Release checks each candidate's journal record before cancelling it.
+        if let (Some(index), Some(next)) = (index.as_mut(), next) {
+            index.entry(next).or_default().insert(id.into());
+        }
         self.write_json(format!("operations/{id}.json"), &record)?;
+        if let (Some(index), Some(previous)) = (index.as_mut(), previous)
+            && let Entry::Occupied(mut entry) = index.entry(previous)
+        {
+            entry.get_mut().remove(id);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
         Ok(record)
     }
 }
