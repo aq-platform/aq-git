@@ -116,6 +116,14 @@ jobs:
             --probe-binary
           (cd "$bundle_dir" && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
           cat "$bundle_dir/verification-summary.json"
+      - name: Verify M8 source exchange against the packaged executable
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          scripts/check-m8-source-exchange \
+            --binary "${RUNNER_TEMP}/release-bundle/aq-git-${commit}-linux-x86_64" \
+            --git "$AQ_GIT_TEST_GIT" --git-lfs "$AQ_GIT_TEST_GIT_LFS" \
+            --revision "$commit" | tee "${RUNNER_TEMP}/m8-source-exchange.jsonl"
       - name: Verify the release executable in a Linux runtime image
         run: |
           set -euo pipefail
@@ -151,6 +159,7 @@ jobs:
           path: |
             ${{ runner.temp }}/release-bundle/verification-summary.json
             ${{ runner.temp }}/release-bundle/image-verification.json
+            ${{ runner.temp }}/m8-source-exchange.jsonl
             ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json
             ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json.sha256
       - name: Publish immutable release inputs on protected main

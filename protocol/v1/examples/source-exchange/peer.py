@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import socket
+import sys
 from pathlib import Path
 
 
@@ -62,6 +63,11 @@ def main():
     read.add_argument("sha256")
     read.add_argument("size", type=int)
     read.add_argument("output", type=Path)
+    for operation in ("inspect", "lfs-manifest"):
+        metadata = sub.add_parser(operation)
+        metadata.add_argument("revision")
+        metadata.add_argument("retention_handle")
+        metadata.add_argument("--repository-identity", required=True)
     args = parser.parse_args()
 
     headers = {
@@ -90,10 +96,12 @@ def main():
         if args.action == "candidate":
             body = {"artifact_handle": args.artifact_handle, "source": oid(args.source)}
         else:
-            body = {
-                "commit": oid(args.revision), "retention_handle": args.retention_handle,
-                "inventory_sha256": args.inventory_sha256, "sha256": args.sha256, "size": args.size,
-            }
+            body = {"commit": oid(args.revision), "retention_handle": args.retention_handle}
+            headers.update({"AQ-Source-Commit": args.revision,
+                            "AQ-Source-Retention-Handle": args.retention_handle})
+            if args.action == "read":
+                body.update(inventory_sha256=args.inventory_sha256, sha256=args.sha256,
+                            size=args.size)
         conn.request("POST", f"{prefix}/{args.action}", json.dumps(body), headers)
 
     with conn.getresponse() as response:
@@ -108,6 +116,20 @@ def main():
                 raise SystemExit("response differs from the authorized read")
             stream_verified(response, args.output, args.size, args.sha256)
             print(json.dumps(expected))
+        elif args.action in ("inspect", "lfs-manifest") and response.status == 200:
+            data = response.read(8 * 1024 * 1024 + 1)
+            if (len(data) > 8 * 1024 * 1024
+                    or response.getheader("Content-Length") != str(len(data))
+                    or response.getheader("AQ-Manifest-SHA256") != hashlib.sha256(data).hexdigest()):
+                raise SystemExit("metadata differs from the advertised digest or length")
+            result = json.loads(data)
+            expected = {"attempt_id": args.attempt, "repository_id": args.repository,
+                        "repository_identity": args.repository_identity,
+                        "binding_generation": args.generation, "commit": oid(args.revision),
+                        "retention_handle": args.retention_handle}
+            if any(result.get(key) != value for key, value in expected.items()):
+                raise SystemExit("metadata differs from the authorized source")
+            sys.stdout.buffer.write(data)
         else:
             print(response.read().decode())
         # 409 with a missing list is a pending operation and can be retried.

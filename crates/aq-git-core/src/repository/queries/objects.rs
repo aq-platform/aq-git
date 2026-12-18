@@ -24,14 +24,14 @@ impl RepositoryManager {
     fn query_submodules(&self, b: &Binding, p: &Value) -> Result<Value> {
         let commit = oid(p, "commit")?;
         self.require_commit(b, &commit)?;
-        let (metadata, entries) = super::super::registration::direct_submodules(
+        let submodules = super::super::registration::direct_submodules(
             &mut |args| self.git(&b.repository_id, args),
             &commit,
         )?;
         Ok(
             json!({"repository_id":b.repository_id,"binding_generation":b.binding_generation,
             "repository_identity":b.identity,"commit":typed(&commit),
-            "gitmodules_blob":metadata.map(|hex| typed(&hex)),"entries":entries}),
+            "gitmodules_blob":submodules.gitmodules_blob,"entries":submodules.entries}),
         )
     }
     fn query_contains(&self, b: &Binding, p: &Value) -> Result<Value> {
@@ -259,6 +259,15 @@ impl RepositoryManager {
                 "LFS inspection is disabled by feature_profile no_attributes_v1",
             ));
         }
+        let (inspection, tree) = self.inspect_source_revision(b, commit)?;
+        Ok((inspection.lfs, tree))
+    }
+
+    pub(crate) fn inspect_source_revision(
+        &self,
+        b: &Binding,
+        commit: &str,
+    ) -> Result<(crate::lfs::TreeInspection, String)> {
         let pool = self.pool_path(&b.repository_id);
         let (kind, bytes) = self.readers.object(&self.runner, &pool, commit, 65536)?;
         if kind != "commit" {
@@ -293,16 +302,16 @@ impl RepositoryManager {
             }
             Ok(bytes)
         };
-        let inventory = crate::lfs::inspect_tree(
+        let inspection = crate::lfs::inspect_tree(
             &pool,
             commit,
+            b.allow_lfs(),
             true,
-            false,
             &self.runner,
             &mut git_run,
             &mut read_blob,
         )?;
-        Ok((inventory, tree))
+        Ok((inspection, tree))
     }
     fn query_diff(&self, b: &Binding, p: &Value) -> Result<Value> {
         let id = &b.repository_id;

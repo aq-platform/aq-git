@@ -162,8 +162,8 @@ impl RepositoryService {
             check_deadline()?;
             let tree = self.git_at(path, vec!["rev-parse".into(), format!("{commit}^{{tree}}")])?;
             if trees.insert(tree) {
-                let inventory = self.inspect_local_tree(path, &commit, allow_lfs, true)?;
-                coverage.add_objects(inventory.objects)?;
+                let inspection = self.inspect_local_tree(path, &commit, allow_lfs, true)?;
+                coverage.add_objects(inspection.lfs.objects)?;
             }
             coverage.revisions.insert(commit);
         }

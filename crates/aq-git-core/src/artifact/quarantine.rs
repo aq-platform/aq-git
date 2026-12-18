@@ -81,6 +81,7 @@ impl Incoming<'_> {
             "fetch.unpackLimit=1".into(),
             "fetch".into(),
             "--no-tags".into(),
+            "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
             verified_bundle.to_string_lossy().into_owned(),
             format!("{reference}:{reference}"),
