@@ -1,6 +1,6 @@
 use super::*;
 use crate::{artifact::lfs::Upload, operations};
-use aq_git_protocol::{LFS_READ, ObjectId, Request};
+use aq_git_protocol::{LFS_INVENTORY, LFS_READ, ObjectId, Request};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -294,7 +294,7 @@ impl Shared {
         let head = body.head;
         let source: SourceRevision = read_json(body, out)?;
         check_read_grant(head, &source.commit, &source.retention_handle, true)?;
-        let request = scope.request(grant, "lfs.inventory", json!({}));
+        let request = scope.request(grant, LFS_INVENTORY, json!({}));
         let repo = &grant.repository;
         let service = &self.service;
         let lock = RepositoryService::lock(&service.mutation_locks, repo);
@@ -302,6 +302,7 @@ impl Shared {
         let lifecycle = service.repositories.repository_lifecycle(repo);
         let lease = crate::git::read_with_deadline(&lifecycle)?;
         let binding = self.check_source_binding(&request)?;
+        let heavy = service.repositories.heavy_budget.acquire()?;
         let retained = service
             .active_handle(repo, &source.retention_handle)
             .map_err(|error| match error.code.as_str() {
@@ -309,7 +310,7 @@ impl Shared {
                 _ => error,
             })?;
         let commit = &source.commit.hex;
-        if retained.binding_generation != binding.binding_generation
+        if retained.id != source.retention_handle
             || !retained
                 .refs
                 .iter()
@@ -317,7 +318,6 @@ impl Shared {
         {
             return Err(source_denied().into());
         }
-        let heavy = service.repositories.heavy_budget.acquire()?;
         let (tree_features, tree) = service
             .repositories
             .inspect_source_revision(&binding, commit)?;

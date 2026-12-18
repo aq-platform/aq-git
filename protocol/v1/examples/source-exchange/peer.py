@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import socket
+import sys
 from pathlib import Path
 
 
@@ -66,6 +67,7 @@ def main():
         metadata = sub.add_parser(operation)
         metadata.add_argument("revision")
         metadata.add_argument("retention_handle")
+        metadata.add_argument("--repository-identity", required=True)
     args = parser.parse_args()
 
     headers = {
@@ -122,11 +124,12 @@ def main():
                 raise SystemExit("metadata differs from the advertised digest or length")
             result = json.loads(data)
             expected = {"attempt_id": args.attempt, "repository_id": args.repository,
+                        "repository_identity": args.repository_identity,
                         "binding_generation": args.generation, "commit": oid(args.revision),
                         "retention_handle": args.retention_handle}
             if any(result.get(key) != value for key, value in expected.items()):
                 raise SystemExit("metadata differs from the authorized source")
-            print(data.decode())
+            sys.stdout.buffer.write(data)
         else:
             print(response.read().decode())
         # 409 with a missing list is a pending operation and can be retried.

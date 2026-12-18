@@ -69,10 +69,13 @@ class Fixture:
             "remote_url": str(upstream), "allow_file_transport": True,
             "allowed_refs": ["refs/heads/main"],
         }, generation=0)
+        self.register_worker(repo, identity, profile)
+        return repo
+
+    def register_worker(self, repo, identity, profile):
         self.call(self.worker, repo, "repo.register", {
             "identity": identity, "mode": "worker", "feature_profile": profile,
         }, generation=0)
-        return repo
 
     def pool(self, state, repo):
         return state / "repositories" / repo / "objects.git"
@@ -158,6 +161,7 @@ class Fixture:
             "Content-Type": "application/json",
         }
         headers.update(extra or {})
+        headers = {key: value for key, value in headers.items() if value is not None}
         method = "PUT" if route.startswith("objects/") else "POST"
         conn = UnixHTTP(str(self.http))
         try:
@@ -186,6 +190,19 @@ class Fixture:
         assert result["commit"] == oid(commit) and result["retention_handle"] == handle
         return result, data
 
+    def verify_manifest_peer(self, repo, base, commit, handle, identity, expected_bytes):
+        command = [
+            ROOT / "protocol/v1/examples/source-exchange/peer.py",
+            "--socket", self.http, "--repository", repo, "--attempt", self.attempt,
+            "--base", base, "--task-ref", "refs/heads/aq/m8-fixture", "--operation", uid(),
+            "--generation", "1", "lfs-manifest", commit, handle, "--repository-identity",
+        ]
+        verified = subprocess.run([*command, identity], capture_output=True, check=True)
+        assert verified.stdout == expected_bytes
+        refused = subprocess.run([*command, "other-identity"], capture_output=True)
+        assert refused.returncode == 1 and not refused.stdout
+        assert b"differs from the authorized source" in refused.stderr
+
 
 def raw_byte_parent(f):
     _, child_a = f.child()
@@ -196,20 +213,25 @@ def raw_byte_parent(f):
     f.lacks_child(f.central, repo, child_a)
     manual = f.stage_bundle(f.worker, repo, "parent", parent, p, p)
     failures = []
+    expected_tree = f.git(parent, "ls-tree", "-rz", p)
+
+    def check_import(artifact):
+        assert artifact["source"] == oid(p)
+        assert f.git(f.pool(f.worker, repo), "ls-tree", "-rz", p) == expected_tree
+        f.lacks_child(f.worker, repo, child_a)
+
     try:
-        accepted = f.call(f.worker, repo, "artifact.import", {"artifact_handle": manual})
-        assert accepted["source"] == oid(p)
+        check_import(f.call(f.worker, repo, "artifact.import", {"artifact_handle": manual}))
     except AssertionError as error:
         failures.append(str(error))
+    f.worker = f.root / "roundtrip-worker"
+    f.register_worker(repo, "parent", "no_attributes_v1")
     try:
         artifact = f.export(repo, p, p, retained["retention_handle"])
-        assert f.restore(repo, artifact)["source"] == oid(p)
+        check_import(f.restore(repo, artifact))
     except AssertionError as error:
         failures.append(str(error))
     assert not failures, failures
-    pool = f.pool(f.worker, repo)
-    assert f.git(pool, "ls-tree", "-rz", p) == f.git(parent, "ls-tree", "-rz", p)
-    f.lacks_child(f.worker, repo, child_a)
     return {"parent": p, "child": child_a, "raw_path_hex": b"ordinary-\xff".hex()}
 
 
@@ -275,6 +297,7 @@ def offline_exchange(f):
         shutil.rmtree(upstream)
 
     f.lacks_child(f.central, parent_repo, a)
+    f.lacks_child(f.central, parent_repo, b)
     with f.serve():
         metadata = {}
         failures = []
@@ -297,6 +320,7 @@ def offline_exchange(f):
 
         assert inspected["submodules"]["gitmodules_blob"] == object_at(".gitmodules")
         assert f.metadata(parent_repo, base, "lfs-manifest", p, retained)[1] == raw
+        f.verify_manifest_peer(parent_repo, base, p, retained, "parent", raw)
         inventory = inspected["lfs_inventory"]
         assert manifest == {**inventory, "attempt_id": f.attempt, "repository_identity": "parent",
                             "retention_handle": retained}
@@ -315,15 +339,19 @@ def offline_exchange(f):
         for route in ("inspect", "lfs-manifest"):
             f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Binding-Generation": "2"}, status=409)
             f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Attempt": uid()}, status=400)
+            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Repository": child_repo}, status=400)
             f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Source-Commit": base}, status=403)
-            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Source-Retention-Handle": ""}, status=403)
+            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Source-Retention-Handle": None}, status=403)
+            f.metadata(parent_repo, base, route, p, retained, extra={"AQ-Source-Retention-Handle": uid()}, status=403)
+            f.metadata(parent_repo, base, route, p, retained, extra={"aq-source-commit": p}, status=400)
             f.metadata(parent_repo, base, route, base, retained, status=403)
             f.metadata(child_repo, a, route, a, retained, status=403)
             f.metadata(child_repo, a, route, a, handle_b, status=403)
 
         ordinary, _ = f.metadata(child_repo, a, "inspect", a, handle_a)
         assert ordinary["submodules"] == {"entries": [], "gitmodules_blob": None}
-        empty, _ = f.metadata(child_repo, a, "lfs-manifest", a, handle_a)
+        empty, empty_bytes = f.metadata(child_repo, a, "lfs-manifest", a, handle_a)
+        assert f.metadata(child_repo, a, "lfs-manifest", a, handle_a)[1] == empty_bytes
         assert empty["entries"] == empty["objects"] == []
         assert empty["totals"] == {"entries": 0, "unique_objects": 0, "unique_bytes": 0}
         read = {"commit": oid(p), "retention_handle": retained, "sha256": digest, "size": len(asset),
@@ -340,6 +368,7 @@ def offline_exchange(f):
         uploaded, headers = f.http_call(parent_repo, base, "read", read, extra=read_scope)
         assert headers["AQ-LFS-SHA256"] == digest and uploaded == asset
 
+    assert inventory == f.call(f.central, parent_repo, "lfs.inventory", {"commit": oid(p)}, mutate=False)
     artifact_a = f.export(child_repo, a, a, handle_a)
     artifact_p = f.export(parent_repo, base, p, retained)
     assert f.restore(child_repo, artifact_a)["source"] == oid(a)
