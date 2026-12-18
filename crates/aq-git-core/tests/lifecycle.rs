@@ -7,6 +7,157 @@ use serde_json::json;
 use support::*;
 
 #[test]
+fn add_only_binding_updates_preserve_live_work_and_retention() {
+    use aq_git_core::state::WriteFault;
+
+    let f = Fixture::new();
+    let workspace = f.create_workspace();
+    let checkpoint = success(
+        &f.service,
+        request(
+            &f.repository,
+            "workspace.checkpoint",
+            json!({"workspace_id":workspace["workspace_id"],"expected_generation":1,
+                "expected_head":oid(&f.base),"quiescent":true}),
+        ),
+    );
+    let retained = success(
+        &f.service,
+        request(
+            &f.repository,
+            "repo.retain_commit",
+            json!({"repository_identity":"fixture","commit":oid(&f.base),"ref":"refs/heads/main"}),
+        ),
+    );
+    let at = |generation, operation, params| {
+        let mut r = request(&f.repository, operation, params);
+        r.expected_binding_generation = Some(generation);
+        r
+    };
+    let inspect = |generation, handle: &serde_json::Value| {
+        success(
+            &f.service,
+            at(generation, "retention.inspect", json!({"handle_id":handle})),
+        )
+    };
+    let handle = &checkpoint["retention_handle"];
+    let original = inspect(1, handle);
+    assert_eq!(original["state"], "active");
+    let release = |generation, record: &serde_json::Value| {
+        at(
+            generation,
+            "retention.release",
+            json!({"handle_id":record["id"],
+            "expected_generation":record["generation"],"refs":record["refs"],"reason":"test release"}),
+        )
+    };
+    let pending = release(1, &inspect(1, &retained["retention_handle"]));
+    f.service
+        .root
+        .inject_write_failure_after(1, WriteFault::AfterRename);
+    let interrupted = f.service.execute(pending.clone());
+    assert_eq!(interrupted.error.unwrap().code, "io_error");
+    assert_eq!(interrupted.operation_state.as_deref(), Some("pending"));
+    assert_eq!(
+        inspect(1, &retained["retention_handle"])["state"],
+        "releasing"
+    );
+
+    let mut binding = success(&f.service, at(1, "repo.show", json!({})));
+    binding["binding_generation"] = json!(2);
+    binding["allowed_refs"] = json!(["refs/heads/main", "refs/heads/dev"]);
+    let mut skipped_generation = binding.clone();
+    skipped_generation["binding_generation"] = json!(3);
+    let refused = f.service.execute(at(
+        1,
+        "repo.binding-update",
+        json!({
+            "binding":skipped_generation,"reason":"reject jumping a central generation"
+        }),
+    ));
+    assert_eq!(refused.error.unwrap().code, "binding_conflict");
+    let update = at(
+        1,
+        "repo.binding-update",
+        json!({"binding":binding,"reason":"allow dev"}),
+    );
+
+    // Lose the acknowledgement after the new authority is installed.
+    f.service
+        .root
+        .inject_write_failure_after(4, WriteFault::AfterRename);
+    let interrupted = f.service.execute(update.clone());
+    assert_eq!(interrupted.error.unwrap().code, "io_error");
+    assert_eq!(interrupted.operation_state.as_deref(), Some("pending"));
+    let repo = &f.repository;
+    let installed: serde_json::Value = f
+        .service
+        .root
+        .read_json(format!("repositories/{repo}/binding.json"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed["binding_generation"], 2);
+    let applied = success(&f.service, update.clone());
+    assert_eq!(applied, binding);
+    assert_eq!(success(&f.service, update.clone()), applied);
+    assert_eq!(success(&f.service, at(2, "repo.show", json!({}))), applied);
+    let op = update.operation_id.unwrap();
+    let intent: serde_json::Value = f
+        .service
+        .root
+        .read_json(format!("repositories/{repo}/binding-transitions/{op}.json"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent["live_resource_check_skipped"], "add_only_scopes");
+    assert_eq!(intent["complete"], true);
+
+    binding["binding_generation"] = json!(3);
+    binding["allowed_refs"] = json!(["refs/heads/dev", "refs/heads/main", "refs/heads/dev"]);
+    binding["allowed_targets"] = json!(["refs/heads/dev", "refs/heads/main"]);
+    assert_eq!(
+        success(
+            &f.service,
+            at(
+                2,
+                "repo.binding-update",
+                json!({"binding":binding,"reason":"allow dev as a target"})
+            )
+        ),
+        binding,
+    );
+    assert_eq!(inspect(3, handle), original);
+    let from_old_handle = success(
+        &f.service,
+        at(
+            3,
+            "repo.retain_commit",
+            json!({
+                "repository_identity":"fixture","commit":oid(&f.base),"retention_handle":handle
+            }),
+        ),
+    );
+    assert_eq!(
+        inspect(3, &from_old_handle["retention_handle"])["state"],
+        "active"
+    );
+    assert_eq!(success(&f.service, pending)["state"], "released");
+    success(
+        &f.service,
+        at(
+            3,
+            "workspace.retire",
+            json!({
+                "workspace_id":workspace["workspace_id"],"expected_generation":2,
+                "expected_head":oid(&f.base),"quiescent":true
+            }),
+        ),
+    );
+    let released = success(&f.service, release(3, &inspect(3, handle)));
+    assert_eq!(released["state"], "released");
+    assert_eq!(released["binding_generation"], 1);
+}
+
+#[test]
 fn retirement_release_replay_and_generation_transition_preserve_history() {
     let f = Fixture::new();
     let w = f.create_workspace();

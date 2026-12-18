@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::BTreeSet;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Update {
@@ -40,6 +42,44 @@ impl Binding {
             &self.identity,
             &self.object_format,
         )
+    }
+
+    fn only_adds_scopes(&self, old: &Self) -> bool {
+        let Self {
+            repository_id,
+            binding_generation: _,
+            identity,
+            mode,
+            object_format,
+            allowed_refs,
+            allowed_targets,
+            allowed_target_prefixes,
+            remote_url,
+            credential_profile,
+            allow_file_transport,
+            feature_profile,
+        } = self;
+        if (
+            repository_id.as_str(),
+            mode.as_str(),
+            identity.as_str(),
+            object_format.as_str(),
+        ) != old.repository_identity()
+            || *allowed_target_prefixes != old.allowed_target_prefixes
+            || *remote_url != old.remote_url
+            || *credential_profile != old.credential_profile
+            || *allow_file_transport != old.allow_file_transport
+            || *feature_profile != old.feature_profile
+        {
+            return false;
+        }
+        let refs: BTreeSet<_> = allowed_refs.iter().collect();
+        let targets: BTreeSet<_> = allowed_targets.iter().collect();
+        let old_refs: BTreeSet<_> = old.allowed_refs.iter().collect();
+        let old_targets: BTreeSet<_> = old.allowed_targets.iter().collect();
+        refs.is_superset(&old_refs)
+            && targets.is_superset(&old_targets)
+            && (refs.len() > old_refs.len() || targets.len() > old_targets.len())
     }
 
     pub(super) fn worker_with_remote(&self) -> bool {
@@ -132,18 +172,15 @@ impl RepositoryManager {
         }
         self.check_binding_admission(id, Some(op))?;
         let old = self.binding_unfenced(id)?;
-        if r.expected_binding_generation
-            .is_some_and(|generation| generation != old.binding_generation)
-        {
-            return Err(
-                Error::new("binding_conflict", "Expected current binding generation")
-                    .details(json!({"binding_generation":old.binding_generation})),
-            );
-        }
+        old.check_expected_generation(r.expected_binding_generation)?;
         let p = self.binding_replacement(r, &old)?;
         let new = p.binding;
-        self.check_binding_dependencies(id, op)?;
-        let intent = json!({"format_version":1,"operation_id":op,"old":old,"new":new,"reason":p.reason,"complete":false});
+        let add_only = new.only_adds_scopes(&old);
+        if !add_only {
+            self.check_binding_dependencies(id, op)?;
+        }
+        let intent = json!({"format_version":1,"operation_id":op,"old":old,"new":new,"reason":p.reason,
+            "live_resource_check_skipped":add_only.then_some("add_only_scopes"),"complete":false});
         // Publish admission closure before the first potentially ambiguous durable write.
         self.fence_binding(id, op)?;
         if let Err(error) = self.root.write_json(&transition, &intent) {
@@ -239,6 +276,36 @@ impl RepositoryManager {
         Ok(())
     }
 
+    fn binding_addition_path(repo: &str, generation: u64) -> String {
+        format!("repositories/{repo}/binding-additions/{generation}.json")
+    }
+
+    pub(crate) fn resource_generation_compatible(
+        &self,
+        binding: &Binding,
+        mut generation: u64,
+    ) -> Result<bool> {
+        // Follow only recorded add-only transitions. A drained transition ends
+        // the chain, and a worker transition can skip generation numbers.
+        while generation < binding.binding_generation {
+            let Some(next) = self.root.read_json::<u64>(Self::binding_addition_path(
+                &binding.repository_id,
+                generation,
+            ))?
+            else {
+                return Ok(false);
+            };
+            if next <= generation {
+                return Err(Error::new(
+                    "state_corrupt",
+                    "Invalid binding addition generation",
+                ));
+            }
+            generation = next;
+        }
+        Ok(generation == binding.binding_generation)
+    }
+
     fn finish_binding(&self, path: &str, mut intent: Value) -> Result<Value> {
         if intent["format_version"] != 1 {
             return Err(Error::new(
@@ -292,6 +359,12 @@ impl RepositoryManager {
             ),
             &old,
         )?;
+        if intent["live_resource_check_skipped"] == "add_only_scopes" {
+            self.root.write_json(
+                Self::binding_addition_path(&old.repository_id, old.binding_generation),
+                &new.binding_generation,
+            )?;
+        }
         self.root.write_json(
             format!("repositories/{}/binding.json", new.repository_id),
             &new,

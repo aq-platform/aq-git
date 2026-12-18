@@ -81,6 +81,16 @@ pub enum TargetScope {
     Prefix,
 }
 impl Binding {
+    pub(crate) fn check_expected_generation(&self, expected: Option<u64>) -> Result<()> {
+        if expected.is_some_and(|generation| generation != self.binding_generation) {
+            return Err(
+                Error::new("binding_conflict", "Expected current binding generation")
+                    .details(json!({"binding_generation":self.binding_generation})),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn allow_lfs(&self) -> bool {
         self.feature_profile != json!("no_attributes_v1")
     }
@@ -334,14 +344,7 @@ impl RepositoryManager {
                 .as_deref()
                 .ok_or_else(|| Error::new("invalid_request", "repository_id required"))?,
         )?;
-        if r.expected_binding_generation
-            .is_some_and(|g| g != b.binding_generation)
-        {
-            return Err(
-                Error::new("binding_conflict", "Expected current binding generation")
-                    .details(json!({"binding_generation":b.binding_generation})),
-            );
-        }
+        b.check_expected_generation(r.expected_binding_generation)?;
         Ok(b)
     }
     pub fn git(&self, id: &str, args: Vec<String>) -> Result<Vec<u8>> {

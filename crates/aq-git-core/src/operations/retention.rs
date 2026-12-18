@@ -186,7 +186,11 @@ impl RepositoryService {
                 "resource has no active retention in this repository",
             ));
         }
-        if record.binding_generation != self.repositories.binding(repo)?.binding_generation {
+        let binding = self.repositories.binding(repo)?;
+        if !self
+            .repositories
+            .resource_generation_compatible(&binding, record.binding_generation)?
+        {
             return Err(Error::new(
                 "binding_conflict",
                 "retention belongs to another binding generation",

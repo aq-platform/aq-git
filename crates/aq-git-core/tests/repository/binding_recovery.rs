@@ -3,6 +3,85 @@ use aq_git_core::{
     RepositoryService,
     state::{OperationStatus, WriteFault},
 };
+
+#[test]
+fn binding_updates_other_than_scope_additions_are_blocked_by_live_resources() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
+    let remote = "https://example.test/project.git";
+    let token_file = temp.path().join("token");
+    fs::write(&token_file, "fixture").unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    service
+        .root
+        .write_json(
+            "credential_profiles.json",
+            &json!({
+                "branch-fixture":{"kind":"https_token","remote_url":remote,"token_path":token_file}
+            }),
+        )
+        .unwrap();
+    let repo = uuid::Uuid::new_v4().to_string();
+    let registered = service.execute(request(
+        &repo,
+        "repo.register",
+        json!({"identity":"scope-fixture","mode":"central","remote_url":remote,
+            "allowed_refs":["refs/heads/main","refs/heads/dev","refs/heads/main"],
+            "allowed_targets":["refs/heads/main","refs/heads/dev"],
+            "allowed_target_prefixes":["refs/heads/aq/"]}),
+    ));
+    assert!(registered.ok, "{:?}", registered.error);
+    let original = registered.result.unwrap();
+    let pending = uuid::Uuid::new_v4().to_string();
+    service
+        .root
+        .begin_operation(
+            &pending,
+            &json!({"operation":"repo.sync","repository_id":repo}),
+        )
+        .unwrap();
+
+    for (field, value) in [
+        ("allowed_refs", json!(["refs/heads/dev", "refs/heads/new"])),
+        (
+            "allowed_targets",
+            json!(["refs/heads/dev", "refs/heads/new"]),
+        ),
+        (
+            "allowed_target_prefixes",
+            json!(["refs/heads/aq/", "refs/heads/pr/"]),
+        ),
+        ("remote_url", json!("https://example.test/other.git")),
+        ("credential_profile", json!("branch-fixture")),
+        ("allow_file_transport", json!(true)),
+        ("feature_profile", json!("no_attributes_v1")),
+        ("allowed_refs", json!(["refs/heads/dev", "refs/heads/main"])),
+    ] {
+        let mut replacement = original.clone();
+        replacement["binding_generation"] = json!(2);
+        if field != "allowed_refs" && field != "allowed_targets" {
+            replacement["allowed_refs"] =
+                json!(["refs/heads/main", "refs/heads/dev", "refs/heads/new"]);
+        }
+        replacement[field] = value;
+        let refused = service.execute(request(
+            &repo,
+            "repo.binding-update",
+            json!({"binding":replacement,"reason":"test scope restrictions"}),
+        ));
+        let error = refused.error.unwrap();
+        assert_eq!(error.code, "binding_in_use", "{field}: {error:?}");
+        assert_eq!(
+            error.details["blockers"],
+            json!([{"kind":"operation","id":pending}])
+        );
+    }
+    let current = service.execute(request(&repo, "repo.show", json!({})));
+    assert_eq!(current.result.unwrap(), original);
+}
+
 #[test]
 fn interrupted_binding_transition_fences_new_admission_and_recovers_cached_old_authority() {
     for (point, writes, expected_disk, restart) in [
