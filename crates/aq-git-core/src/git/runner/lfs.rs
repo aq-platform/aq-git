@@ -273,11 +273,15 @@ esac
 
 fn classify_push_error(stderr: &[u8]) -> Error {
     // Diagnostics are classified into fixed error codes and never returned or logged.
-    let diagnostic = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let diagnostic = without_urls(&String::from_utf8_lossy(stderr).to_ascii_lowercase());
     let (code, message) = if diagnostic.contains("expected oid")
         || diagnostic.contains("size mismatch")
         || diagnostic.contains("does not match")
+<<<<<<< HEAD
         || contains_status(&diagnostic, "422")
+=======
+        || has_status(&diagnostic, "422")
+>>>>>>> refs/remotes/central/main
     {
         (
             "lfs_object_corrupt",
@@ -290,8 +294,13 @@ fn classify_push_error(stderr: &[u8]) -> Error {
         || diagnostic.contains("credential fill")
         || diagnostic.contains("access denied")
         || diagnostic.contains("forbidden")
+<<<<<<< HEAD
         || contains_status(&diagnostic, "401")
         || contains_status(&diagnostic, "403")
+=======
+        || has_status(&diagnostic, "401")
+        || has_status(&diagnostic, "403")
+>>>>>>> refs/remotes/central/main
     {
         (
             "lfs_remote_denied",
@@ -306,6 +315,7 @@ fn classify_push_error(stderr: &[u8]) -> Error {
     Error::new(code, message)
 }
 
+<<<<<<< HEAD
 /// Matches an HTTP status code only as a standalone token, so digits inside the signed
 /// URLs, expiry stamps, ports and object IDs that git-lfs echoes never select a class.
 fn contains_status(diagnostic: &str, status: &str) -> bool {
@@ -316,10 +326,34 @@ fn contains_status(diagnostic: &str, status: &str) -> bool {
         !before.is_some_and(|b| b.is_ascii_alphanumeric())
             && !after.is_some_and(|b| b.is_ascii_alphanumeric())
     })
+=======
+/// Drops every word that contains a URL. Transfer failures quote the signed
+/// action URL, whose port, expiry and signature carry arbitrary digits.
+fn without_urls(diagnostic: &str) -> String {
+    diagnostic
+        .lines()
+        .map(|line| {
+            line.split(' ')
+                .filter(|word| !word.contains("://"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Matches an HTTP status only as a whole token, such as `[403]` or `HTTP 401`,
+/// never as digits inside a port, address, timestamp or object ID.
+fn has_status(diagnostic: &str, status: &str) -> bool {
+    diagnostic
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == status)
+>>>>>>> refs/remotes/central/main
 }
 
 #[cfg(test)]
 mod tests {
+<<<<<<< HEAD
     use super::classify_push_error;
 
     #[test]
@@ -333,5 +367,51 @@ mod tests {
         );
         assert_eq!(code("http: 401 unauthorized"), "lfs_remote_denied");
         assert_eq!(code("verify failed: [422] rejected"), "lfs_object_corrupt");
+=======
+    use super::*;
+
+    fn code(stderr: &str) -> String {
+        classify_push_error(stderr.as_bytes()).code
+    }
+
+    #[test]
+    fn push_transport_failures_ignore_status_like_digits_in_urls_and_addresses() {
+        let oid = "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926";
+        // Port, expiry, signature and client address each contain 401, 403 or 422.
+        let url = format!(
+            "https://127.0.0.1:40321/objects/{oid}?op=upload&expires=1797540342&signature=ab403cd4010422ef"
+        );
+        for stderr in [
+            format!("LFS: Put \"{url}\": use of closed network connection\n"),
+            format!(
+                "LFS: Put \"{url}\": write tcp 127.0.0.1:40311->127.0.0.1:42234: write: broken pipe\n"
+            ),
+            format!("LFS: Put {url}: EOF\n"),
+        ] {
+            assert_eq!(code(&stderr), "lfs_object_unavailable", "{stderr}");
+        }
+    }
+
+    #[test]
+    fn push_denials_and_verification_failures_keep_their_classification() {
+        let url = "https://127.0.0.1:35303/objects/ab?op=upload&expires=1&signature=cd";
+        for stderr in [
+            format!("LFS: Authorization error: {url}\nCheck that you have proper access"),
+            "[1b9c] fixture upload denied: [403] fixture upload denied\n".to_owned(),
+            "[1b9c] unauthorized: [401] denied\n".to_owned(),
+            "fatal: could not read Username for 'https://127.0.0.1:1/batch'\n".to_owned(),
+            "`git credential fill` error: exit status 1\n".to_owned(),
+        ] {
+            assert_eq!(code(&stderr), "lfs_remote_denied", "{stderr}");
+        }
+        assert_eq!(
+            code(&format!("LFS: Put \"{url}\": [422] unprocessable\n")),
+            "lfs_object_corrupt"
+        );
+        assert_eq!(
+            code("Uploaded object size mismatch\n"),
+            "lfs_object_corrupt"
+        );
+>>>>>>> refs/remotes/central/main
     }
 }

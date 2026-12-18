@@ -34,24 +34,32 @@ jobs:
       - name: Official Git LFS client pointer tests
         run: |
           set -euo pipefail
+          # Streams test output so failures stay visible, then fails if no test ran.
+          run_selected() {
+            local log
+            log="$(mktemp)"
+            "$@" | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$log"
+          }
           command -v git >/dev/null
           command -v git-lfs >/dev/null
-          output="$(cargo test -p aq-git-core --test repository --locked lfs_official_client -- --skip lfs_official_client_hydration)"
-          printf '%s\n' "$output"
-          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
+          run_selected cargo test -p aq-git-core --test repository --locked lfs_official_client -- --skip lfs_official_client_hydration
       - name: Official Git LFS authenticated HTTPS hydration tests
         run: |
           set -euo pipefail
+          # Streams test output so failures stay visible, then fails if no test ran.
+          run_selected() {
+            local log
+            log="$(mktemp)"
+            "$@" | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$log"
+          }
           test -x "$AQ_GIT_TEST_GIT"
           test -x "$AQ_GIT_TEST_GIT_LFS"
           "$AQ_GIT_TEST_GIT" --version
           "$AQ_GIT_TEST_GIT_LFS" version
-          output="$(cargo test -p aq-git-core --test repository --locked lfs_official_client_hydration)"
-          printf '%s\n' "$output"
-          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
-          output="$(cargo test -p aq-git-cli --test scenario --locked lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket)"
-          printf '%s\n' "$output"
-          printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
+          run_selected cargo test -p aq-git-core --test repository --locked lfs_official_client_hydration
+          run_selected cargo test -p aq-git-cli --test scenario --locked lfs_official_client_reads_only_authorized_checkpoint_custody_over_socket
       - name: Retained Git LFS source exchange with official clients
         run: |
           set -euo pipefail
@@ -60,10 +68,18 @@ jobs:
       - name: Official Git LFS publication tests
         run: |
           set -euo pipefail
+          # Streams test output so failures stay visible, then fails if no test ran.
+          run_selected() {
+            local log
+            log="$(mktemp)"
+            "$@" | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$log"
+          }
           test -x "$AQ_GIT_TEST_GIT"
           test -x "$AQ_GIT_TEST_GIT_LFS"
           "$AQ_GIT_TEST_GIT" --version
           "$AQ_GIT_TEST_GIT_LFS" version
+<<<<<<< HEAD
           output="$(cargo test -p aq-git-core --test publication --locked lfs_official_client_publish)"
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
@@ -78,6 +94,10 @@ jobs:
           output="$(cargo test -p aq-git-cli --test scenario --locked combined_parent_gitlink_and_child_lfs_checkout_scenario)"
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'
+=======
+          run_selected cargo test -p aq-git-core --test publication --locked lfs_official_client_publish
+          run_selected cargo test -p aq-git-cli --test scenario --locked lfs_official_client_publish
+>>>>>>> refs/remotes/central/main
       - run: scripts/check-all
       - run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
