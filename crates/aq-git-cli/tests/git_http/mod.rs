@@ -958,6 +958,48 @@ fn a_try_ref_push_without_the_grant_or_for_another_attempt_is_refused() {
 }
 
 #[test]
+fn retained_fetch_advertises_only_granted_handles() {
+    let f = Fixture::new();
+    let grant = f.grant();
+    let work = f.clone_main("work", &grant);
+    let receipt = f.call("repo.retain_ref", true, json!({"ref":"refs/heads/main"}));
+    let handle = receipt["result"]["retention_handle"].as_str().unwrap();
+    let allowed = format!("refs/aq-git/retained/{handle}");
+    let hidden = format!("refs/aq-git/retained/{}", new_id());
+    git(&f.pool, &["update-ref", &hidden, &f.base]);
+    let unknown = format!(
+        "http.extraHeader=AQ-Retained-Refs: {}",
+        hidden.rsplit('/').next().unwrap()
+    );
+    assert!(
+        !f.client(&work, &grant, &["-c", &unknown, "ls-remote", "origin"])
+            .status
+            .success()
+    );
+    assert!(!f.listing(&work, &grant, &[]).contains(&allowed));
+    let header = format!("http.extraHeader=AQ-Retained-Refs: {handle}");
+    let listing = f.listing(&work, &grant, &["-c", &header]);
+    assert!(listing.contains(&allowed));
+    assert!(!listing.contains(&hidden));
+    f.ok(&work, &grant, &["-c", &header, "fetch", "origin", &allowed]);
+    assert!(
+        !f.client(&work, &grant, &["-c", &header, "fetch", "origin", &hidden])
+            .status
+            .success()
+    );
+    assert!(
+        !f.client(
+            &work,
+            &grant,
+            &["-c", &header, "push", "origin", &format!(":{allowed}")]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(f.pool_ref(&allowed).as_ref(), Some(&f.base));
+}
+
+#[test]
 fn fetch_advertises_try_refs() {
     let f = Fixture::new();
     let (grant, try_ref) = try_grant(&f, &new_id());

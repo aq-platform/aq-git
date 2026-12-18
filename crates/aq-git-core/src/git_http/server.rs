@@ -292,6 +292,27 @@ impl Shared {
                 "only SHA-1 repositories are served",
             ));
         }
+        for handle in &grant.retained_refs {
+            let pin = svc
+                .root
+                .retention(handle)?
+                .filter(|pin| {
+                    pin.id == *handle
+                        && pin.repository_id == grant.repository
+                        && pin.binding_generation == binding.binding_generation
+                        && pin.resource == "retained_ref"
+                        && pin.state == crate::state::RetentionState::Active
+                        && pin.refs.len() == 1
+                        && pin.refs[0].name == format!("refs/aq-git/retained/{handle}")
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        "invalid_grant",
+                        "retained branch unavailable for this binding",
+                    )
+                })?;
+            svc.verify_retention_refs(&pin)?;
+        }
         let pool = svc.artifact_pool_record(&grant.repository)?;
         if pool["lifecycle"] != "present" {
             return Err(Error::new(
@@ -306,7 +327,7 @@ impl Shared {
 
     /// `git <service> --stateless-rpc` on the repository, advertising only
     /// `refs/heads/main`, the `refs/heads/aq/*` task branches and the
-    /// `refs/heads/aq-try/*` try refs.
+    /// `refs/heads/aq-try/*` try refs, plus granted read-only pins for fetch.
     fn command(
         &self,
         grant: &Grant,
@@ -333,6 +354,11 @@ impl Shared {
             "transfer.hideRefs=!{}",
             TRY_PREFIX.trim_end_matches('/')
         ));
+        if service == "upload-pack" {
+            for handle in &grant.retained_refs {
+                config(format!("transfer.hideRefs=!refs/aq-git/retained/{handle}"));
+            }
+        }
         if service == "receive-pack" {
             config("receive.fsckObjects=true".into());
             config(format!("receive.maxInputSize={}", grant.max_push_bytes));
