@@ -41,7 +41,7 @@ Protected `main` runs of [`.github/workflows/check.yml`](../.github/workflows/ch
 Consumers such as `aq-server` must pin an exact 40-hex commit SHA (never a moving tag) and retrieve the artifact over an authenticated channel (or rebuild deterministically from `aq-git-<commit>-source.tar.gz` using `cargo build --release --locked`), then verify checksums, archive commit/inventory, source-to-binary build provenance, client version requirements (`git >= 2.43`, `git-lfs >= 3.6.1`), and live capabilities:
 
 ```sh
-gh run download <PROTECTED_MAIN_RUN_ID> --repo ElectricJack/aq-git --name aq-git-release-<COMMIT> --dir /tmp/aq-git-bundle
+gh run download <PROTECTED_MAIN_RUN_ID> --repo aq-platform/aq-git --name aq-git-release-<COMMIT> --dir /tmp/aq-git-bundle
 (cd /tmp/aq-git-bundle && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
 scripts/release-bundle verify --bundle-dir /tmp/aq-git-bundle --expected-commit <COMMIT> \
   --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs --probe-binary

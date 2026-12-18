@@ -1526,7 +1526,7 @@ def build_bundle(args):
         write_atomic(caps_dest, caps_bytes, mode=0o644)
         caps_sha = sha256_bytes(caps_bytes)
 
-        repo_slug = (ci_meta or {}).get("repository") or "ElectricJack/aq-git"
+        repo_slug = (ci_meta or {}).get("repository") or "aq-platform/aq-git"
         artifact_name = f"aq-git-release-{commit}"
         reproducible_commands = [
             f"sha256sum -c {names['checksums']}",
