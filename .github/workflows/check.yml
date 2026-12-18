@@ -86,71 +86,66 @@ jobs:
       - run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - run: scripts/check-docs
+  release:
+    needs: correctness
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Prepare Bookworm build and runtime images
+        run: |
+          set -euo pipefail
+          for stage in builder runtime; do
+            docker build --platform linux/amd64 --target "$stage" --tag "aq-git-release-$stage" \
+              --file .github/release-bookworm.Dockerfile .github/actions/setup-git-clients
+          done
       - name: Assemble and verify immutable release inputs from clean checkout
         id: release_bundle
         run: |
           set -euo pipefail
           commit="$(git rev-parse HEAD)"
-          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            test "$commit" = "$GITHUB_SHA"
-          fi
+          test "$commit" = "$GITHUB_SHA"
           bundle_dir="${RUNNER_TEMP}/release-bundle"
-          rm -rf "$bundle_dir"
-          scripts/release-bundle build \
-            --source-dir "$GITHUB_WORKSPACE" \
-            --output-dir "$bundle_dir" \
-            --git-executable "$AQ_GIT_TEST_GIT" \
-            --git-lfs-executable "$AQ_GIT_TEST_GIT_LFS" \
+          mkdir "$bundle_dir"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --env CARGO_HOME=/tmp/aq-cargo \
+            --env GITHUB_ACTIONS --env GITHUB_EVENT_NAME --env GITHUB_REF --env GITHUB_REF_PROTECTED \
+            --env GITHUB_REPOSITORY --env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT \
+            --env GITHUB_SHA --env GITHUB_WORKFLOW --env RUNNER_OS --env RUNNER_ARCH \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/source,readonly" \
+            --mount "type=bind,src=$bundle_dir,dst=/release" \
+            aq-git-release-builder python3 /source/scripts/release-bundle build \
+            --source-dir /source --output-dir /release \
+            --git-executable /usr/local/bin/git --git-lfs-executable /usr/local/bin/git-lfs \
             --target x86_64-unknown-linux-gnu \
-            --target-dir "${RUNNER_TEMP}/release-target" \
             --expected-commit "$commit" \
             --require-pinned-clients
-          if [ -f "$bundle_dir/verification-summary.json" ]; then
-            echo "has_summary=true" >> "$GITHUB_OUTPUT"
-          fi
-          scripts/release-bundle verify \
-            --bundle-dir "$bundle_dir" \
-            --expected-commit "$commit" \
-            --git-executable "$AQ_GIT_TEST_GIT" \
-            --git-lfs-executable "$AQ_GIT_TEST_GIT_LFS" \
-            --probe-binary
+          echo "has_summary=true" >> "$GITHUB_OUTPUT"
           (cd "$bundle_dir" && sha256sum -c SHA256SUMS && sha256sum -c ./*.sha256)
-          cat "$bundle_dir/verification-summary.json"
-      - name: Verify M8 source exchange against the packaged executable
-        run: |
-          set -euo pipefail
-          commit="$(git rev-parse HEAD)"
-          scripts/check-m8-source-exchange \
-            --binary "${RUNNER_TEMP}/release-bundle/aq-git-${commit}-linux-x86_64" \
-            --git "$AQ_GIT_TEST_GIT" --git-lfs "$AQ_GIT_TEST_GIT_LFS" \
-            --revision "$commit" | tee "${RUNNER_TEMP}/m8-source-exchange.jsonl"
-      - name: Verify the release executable in a Linux runtime image
+      - name: Verify the packaged executable and M8 source exchange in Bookworm
         run: |
           set -euo pipefail
           commit="$(git rev-parse HEAD)"
           bundle_dir="${RUNNER_TEMP}/release-bundle"
-          git_exec_path="$("$AQ_GIT_TEST_GIT" --exec-path)"
-          context="$(mktemp -d)"
-          trap 'rm -rf "$context"' EXIT
-          docker build --tag aq-git-release-check --file - "$context" <<'DOCKERFILE'
-          FROM ubuntu:24.04
-          RUN apt-get update && apt-get install -y --no-install-recommends git libcurl4t64 python3 \
-              && rm -rf /var/lib/apt/lists/*
-          DOCKERFILE
           # Bundle import checks for 10 GiB of expansion space plus a 256 MiB reserve.
           # Give the disposable scenarios headroom without overriding service limits.
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,mode=1777,size=12g \
-            --user "$(id -u):$(id -g)" \
-            --mount "type=bind,src=$AQ_GIT_TEST_GIT,dst=/usr/local/bin/git,readonly" \
-            --mount "type=bind,src=$AQ_GIT_TEST_GIT_LFS,dst=/usr/local/bin/git-lfs,readonly" \
-            --mount "type=bind,src=$git_exec_path,dst=$git_exec_path,readonly" \
-            --mount "type=bind,src=$bundle_dir,dst=/release,readonly" \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/scripts/release-bundle,dst=/release-bundle,readonly" \
-            aq-git-release-check python3 /release-bundle verify --bundle-dir /release \
+          run_bookworm() {
+            docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,mode=1777,size=12g \
+              --user "$(id -u):$(id -g)" \
+              --mount "type=bind,src=$bundle_dir,dst=/release,readonly" \
+              --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/source,readonly" \
+              aq-git-release-runtime python3 "$@"
+          }
+          run_bookworm /source/scripts/release-bundle verify --bundle-dir /release \
             --expected-commit "$commit" --git-executable /usr/local/bin/git \
-            --git-lfs-executable /usr/local/bin/git-lfs --run-live-scenarios \
-            | tee "$context/image-verification.json"
-          mv "$context/image-verification.json" "$bundle_dir/image-verification.json"
+            --git-lfs-executable /usr/local/bin/git-lfs --require-bookworm --run-live-scenarios \
+            | tee "${RUNNER_TEMP}/image-verification.json"
+          mv "${RUNNER_TEMP}/image-verification.json" "$bundle_dir/image-verification.json"
+          run_bookworm /source/scripts/check-m8-source-exchange \
+            --binary "/release/aq-git-${commit}-linux-x86_64" \
+            --git /usr/local/bin/git --git-lfs /usr/local/bin/git-lfs --revision "$commit" \
+            | tee "${RUNNER_TEMP}/m8-source-exchange.jsonl"
       - name: Retain sanitized verification summary
         if: always() && steps.release_bundle.outputs.has_summary == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -163,7 +158,7 @@ jobs:
             ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json
             ${{ runner.temp }}/release-bundle/aq-git-*-capabilities.json.sha256
       - name: Publish immutable release inputs on protected main
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: aq-git-release-${{ github.sha }}

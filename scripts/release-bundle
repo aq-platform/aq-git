@@ -19,6 +19,7 @@ import io
 import json
 import os
 from pathlib import Path
+from platform import freedesktop_os_release
 import re
 import shutil
 import stat
@@ -232,12 +233,12 @@ def parse_min_tuple(version_str):
 
 
 def parse_pinned_clients(source_dir):
-    action = Path(source_dir) / ".github/actions/setup-git-clients/action.yml"
+    installer = Path(source_dir) / ".github/actions/setup-git-clients/install.sh"
     pinned = {}
-    if action.is_file():
-        text = action.read_text(encoding="utf-8")
+    if installer.is_file():
+        text = installer.read_text(encoding="utf-8")
         for key in ("GIT_VERSION", "GIT_SHA256", "GIT_LFS_VERSION", "GIT_LFS_SHA256"):
-            match = re.search(rf'^\s*{key}:\s*"([^"]+)"', text, re.MULTILINE)
+            match = re.search(rf'^{key}="([^"]+)"$', text, re.MULTILINE)
             if match:
                 pinned[key] = match.group(1)
     return pinned
@@ -1388,13 +1389,14 @@ def build_bundle(args):
             if lfs_ver < parse_min_tuple(DEFAULT_GIT_LFS_MINIMUM):
                 fail("invalid_client_requirements", f"Observed git-lfs {git_lfs_version_str!r} is below minimum {DEFAULT_GIT_LFS_MINIMUM}")
         if args.require_pinned_clients:
-            if pinned.get("GIT_VERSION") and git_ver != parse_min_tuple(pinned["GIT_VERSION"]):
+            if len(pinned) != 4:
+                fail("invalid_client_requirements", "The Git client installer must record both version and checksum pins")
+            if git_ver != parse_min_tuple(pinned["GIT_VERSION"]):
                 fail("invalid_client_requirements", f"Observed Git {git_version_str!r} does not match pinned {pinned['GIT_VERSION']}")
-            if pinned.get("GIT_LFS_VERSION"):
-                if git_lfs_version_str is None:
-                    fail("invalid_client_requirements", "Pinned git-lfs required but not provided")
-                if parse_version_tuple(git_lfs_version_str, "git-lfs/") != parse_min_tuple(pinned["GIT_LFS_VERSION"]):
-                    fail("invalid_client_requirements", f"Observed git-lfs {git_lfs_version_str!r} does not match pinned {pinned['GIT_LFS_VERSION']}")
+            if git_lfs_version_str is None:
+                fail("invalid_client_requirements", "Pinned git-lfs required but not provided")
+            if parse_version_tuple(git_lfs_version_str, "git-lfs/") != parse_min_tuple(pinned["GIT_LFS_VERSION"]):
+                fail("invalid_client_requirements", f"Observed git-lfs {git_lfs_version_str!r} does not match pinned {pinned['GIT_LFS_VERSION']}")
 
         # Produce deterministic source archive directly from the clean checkout.
         archive_dest = output_dir / names["archive"]
@@ -1470,6 +1472,7 @@ def build_bundle(args):
                 "run_id": os.environ.get("GITHUB_RUN_ID", ""),
                 "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
                 "ref": os.environ.get("GITHUB_REF", ""),
+                "ref_protected": os.environ.get("GITHUB_REF_PROTECTED") == "true",
                 "sha": os.environ.get("GITHUB_SHA", ""),
                 "event_name": os.environ.get("GITHUB_EVENT_NAME", ""),
                 "runner_os": os.environ.get("RUNNER_OS", ""),
@@ -1480,6 +1483,7 @@ def build_bundle(args):
             and ci_meta.get("event_name") == "push"
             and ci_meta.get("ref") == "refs/heads/main"
             and ci_meta.get("sha") == commit
+            and ci_meta.get("ref_protected")
         )
 
         requirements = {
@@ -1672,6 +1676,7 @@ def build_bundle(args):
         git_lfs_executable=git_lfs_executable,
         probe_binary=True,
         run_live_scenarios=False,
+        require_bookworm=False,
         allow_test_provenance=(args.test_builder is not None),
         allow_without_git_lfs=args.allow_without_git_lfs,
     )
@@ -1682,6 +1687,15 @@ def build_bundle(args):
 def verify_bundle(args):
     if args.run_live_scenarios and (args.git_executable is None or args.git_lfs_executable is None):
         fail("invalid_arguments", "--run-live-scenarios requires --git-executable and --git-lfs-executable")
+    runtime = None
+    if args.require_bookworm:
+        if not args.run_live_scenarios:
+            fail("invalid_arguments", "--require-bookworm requires --run-live-scenarios")
+        os_release = freedesktop_os_release()
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+        if (os_release.get("ID"), os_release.get("VERSION_CODENAME"), libc) != ("debian", "bookworm", "glibc 2.36"):
+            fail("runtime_mismatch", "Release verification requires Debian Bookworm with glibc 2.36")
+        runtime = {"distribution": "debian", "codename": "bookworm", "libc": libc}
     commit = args.expected_commit
     if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
         fail(
@@ -1893,6 +1907,7 @@ def verify_bundle(args):
         "capabilities_verified": caps_check,
         "live_probe": live_probe,
         "live_scenarios": live_scenarios,
+        **({"runtime": runtime} if runtime else {}),
     }
 
 
@@ -1909,7 +1924,7 @@ def build_parser():
     p_build.add_argument("--target-dir", type=Path, help="Isolated Cargo target dir (recommended under /tmp or RUNNER_TEMP)")
     p_build.add_argument("--expected-commit", help="Optional 40-hex commit SHA HEAD must match")
     p_build.add_argument("--require-pinned-clients", action="store_true",
-                         help="Require Git and git-lfs versions to match .github/actions/setup-git-clients/action.yml")
+                         help="Require Git and git-lfs versions to match the CI client installer pins")
     p_build.add_argument("--allow-without-git-lfs", action="store_true",
                          help="Permit driver testing when official git-lfs is unavailable")
     p_build.add_argument("--skip-live-scenarios", action="store_true",
@@ -1927,6 +1942,8 @@ def build_parser():
     p_verify.add_argument("--probe-binary", action="store_true", help="Run the bundle binary to verify live CLI identity and capabilities")
     p_verify.add_argument("--run-live-scenarios", action="store_true",
                           help="Probe the bundle binary and run all disposable checkout scenarios")
+    p_verify.add_argument("--require-bookworm", action="store_true",
+                          help="Require the Bookworm glibc baseline for --run-live-scenarios")
     p_verify.add_argument("--allow-test-provenance", action="store_true", help=argparse.SUPPRESS)
     p_verify.add_argument("--allow-without-git-lfs", action="store_true",
                           help="Permit verification of bundles built without git-lfs (offline driver tests only)")
