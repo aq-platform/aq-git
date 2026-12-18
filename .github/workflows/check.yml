@@ -129,7 +129,9 @@ jobs:
           RUN apt-get update && apt-get install -y --no-install-recommends git libcurl4t64 python3 \
               && rm -rf /var/lib/apt/lists/*
           DOCKERFILE
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,mode=1777 \
+          # Bundle import checks for 10 GiB of expansion space plus a 256 MiB reserve.
+          # Give the disposable scenarios headroom without overriding service limits.
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,mode=1777,size=12g \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,src=$AQ_GIT_TEST_GIT,dst=/usr/local/bin/git,readonly" \
             --mount "type=bind,src=$AQ_GIT_TEST_GIT_LFS,dst=/usr/local/bin/git-lfs,readonly" \
