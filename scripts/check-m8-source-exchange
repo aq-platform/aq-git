@@ -53,7 +53,7 @@ class Fixture:
 
     def call(self, state, repo, operation, params, *, generation=1, mutate=True, error=None):
         _, response = release["invoke_aq_git_direct"](
-            self.args.binary, state, self.args.git, self.args.git_lfs, operation, params,
+            self.args.binary, state, self.args.git, self.args.git_lfs_option, operation, params,
             repository_id=repo, generation=generation, mutate=mutate,
         )
         if error is not None:
@@ -130,11 +130,14 @@ class Fixture:
     @contextmanager
     def serve(self):
         rpc = self.root / "rpc.sock"
-        with subprocess.Popen([
+        command = [
             self.args.binary, "--state-dir", self.central, "--git-executable", self.args.git,
-            "--git-lfs-executable", self.args.git_lfs, "--listen", rpc,
-            "--git-http-socket", self.http, "serve",
-        ], env=release["clean_env"](), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+        ]
+        if self.args.git_lfs_option is not None:
+            command.extend(["--git-lfs-executable", self.args.git_lfs_option])
+        command.extend(["--listen", rpc, "--git-http-socket", self.http, "serve"])
+        with subprocess.Popen(command, env=release["clean_env"](), stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as proc:
             try:
                 deadline = time.monotonic() + 10
                 while True:
@@ -411,6 +414,9 @@ def main():
     if args.revision is not None and (len(args.revision) != 40
                                       or any(c not in "0123456789abcdef" for c in args.revision)):
         parser.error("--revision requires a full SHA-1 commit")
+    # The historical comparison pin predates the Git LFS executable option.
+    help_text = subprocess.check_output([args.binary, "--help"], env=release["clean_env"]())
+    args.git_lfs_option = args.git_lfs if b"--git-lfs-executable" in help_text else None
     print(json.dumps({"binary": str(args.binary), "binary_sha256": sha256_file(args.binary),
                       "source_revision": args.revision,
                       "git": str(args.git), "git_lfs": str(args.git_lfs)}, sort_keys=True), flush=True)
