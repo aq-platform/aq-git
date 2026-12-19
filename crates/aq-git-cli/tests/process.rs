@@ -873,3 +873,140 @@ os.execv({git:?}, [{git:?}, '--version'])
     wait_until(|| threads() == baseline);
     assert_eq!(children(server.0.id()), vec![engine]);
 }
+
+#[test]
+fn remote_unavailable_cli_preserves_exit_code_and_redacts_response_and_logs() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    let repo = uuid::Uuid::new_v4().to_string();
+    let url_password = format!("clipw_{}", uuid::Uuid::new_v4().simple());
+    let bearer_secret = format!("clibrr_{}", uuid::Uuid::new_v4().simple());
+    let wrapper = temp.path().join("git-remote-fail");
+    let script = format!(
+        "#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = ls-remote ]; then\n  printf 'fatal: unable to access \"https://bot:{url_password}@example.test/org/repo.git\": Could not resolve host: example.test\\n' >&2\n  printf '> Authorization: Bearer {bearer_secret}\\n' >&2\n  exit 128\n fi\ndone\nexec '{}' \"$@\"\n",
+        test_git::executable().display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reg_input = temp.path().join("register.json");
+    std::fs::write(
+        &reg_input,
+        serde_json::to_vec(&json!({
+            "protocol_version": 1,
+            "request_id": "cli-reg",
+            "operation": "repo.register",
+            "repository_id": repo,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "expected_binding_generation": 0,
+            "params": {
+                "identity": "fixture",
+                "mode": "central",
+                "remote_url": "https://example.test/org/repo.git",
+                "allowed_refs": ["refs/heads/main"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reg = bin_with_git(&wrapper)
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&root)
+        .arg("--input")
+        .arg(&reg_input)
+        .arg("request")
+        .output()
+        .unwrap();
+    assert!(
+        reg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reg.stderr)
+    );
+
+    let sync_input = temp.path().join("sync.json");
+    std::fs::write(
+        &sync_input,
+        serde_json::to_vec(&json!({
+            "protocol_version": 1,
+            "request_id": "cli-sync",
+            "operation": "repo.sync",
+            "repository_id": repo,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "expected_binding_generation": 1,
+            "params": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let sync = bin_with_git(&wrapper)
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&root)
+        .arg("--input")
+        .arg(&sync_input)
+        .arg("request")
+        .output()
+        .unwrap();
+    assert_eq!(sync.status.code(), Some(4));
+    let stdout = String::from_utf8_lossy(&sync.stdout);
+    let stderr = String::from_utf8_lossy(&sync.stderr);
+    let response: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "remote_unavailable");
+    assert_eq!(response["error"]["details"]["cause_class"], "dns");
+    assert_eq!(response["error"]["details"]["exit_code"], 128);
+    let tail = response["error"]["details"]["stderr_tail"]
+        .as_str()
+        .unwrap();
+    assert!(tail.contains("[REDACTED]"), "{tail}");
+    assert!(tail.contains("Could not resolve host"), "{tail}");
+    for secret in [&url_password, &bearer_secret] {
+        assert!(!stdout.contains(secret), "leaked {secret} in stdout");
+        assert!(!stderr.contains(secret), "leaked {secret} in stderr");
+    }
+
+    // Human-readable CLI mode preserves exit code 4 and never leaks secrets to stdout or stderr.
+    let human_input = temp.path().join("sync-human.json");
+    std::fs::write(
+        &human_input,
+        serde_json::to_vec(&json!({
+            "protocol_version": 1,
+            "request_id": "cli-sync-human",
+            "operation": "repo.sync",
+            "repository_id": repo,
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "expected_binding_generation": 1,
+            "params": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let human = bin_with_git(&wrapper)
+        .arg("--state-dir")
+        .arg(&root)
+        .arg("--input")
+        .arg(&human_input)
+        .arg("request")
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(4));
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    let human_stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        human_stdout.contains("remote_unavailable"),
+        "{human_stdout}"
+    );
+    assert!(human_stdout.contains("dns"), "{human_stdout}");
+    for secret in [&url_password, &bearer_secret] {
+        assert!(
+            !human_stdout.contains(secret),
+            "leaked {secret} in human stdout"
+        );
+        assert!(
+            !human_stderr.contains(secret),
+            "leaked {secret} in human stderr"
+        );
+    }
+}

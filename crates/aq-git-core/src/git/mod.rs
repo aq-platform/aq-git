@@ -7,3 +7,4 @@ pub mod objects;
 pub mod capabilities;
 
 pub(crate) mod credentials;
+pub mod remote_failure;

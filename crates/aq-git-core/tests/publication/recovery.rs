@@ -242,6 +242,16 @@ fn unavailable_remote_reconciliation_preserves_hold_then_fresh_command_recovers(
     let unavailable = success(f.service.execute(reconcile.clone()));
     assert_eq!(unavailable["outcome"], "indeterminate");
     assert_eq!(unavailable["observation_error"], "remote_unavailable");
+    assert_eq!(
+        unavailable["observation_error_details"]["cause_class"],
+        "not_found"
+    );
+    assert!(
+        !unavailable["observation_error_details"]["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
     let after = f.service.root.operation(&target).unwrap().unwrap();
     assert_eq!(after.status, aq_git_core::state::OperationStatus::Pending);
     assert_eq!(after.generation, before.generation);

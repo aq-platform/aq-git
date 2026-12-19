@@ -3,7 +3,13 @@ mod service_fixture;
 mod support;
 #[path = "../../test-support/mod.rs"]
 mod test_git;
-use aq_git_core::{RepositoryService, git::GitRunner};
+use aq_git_core::{
+    RepositoryService,
+    git::{
+        GitRunner,
+        remote_failure::{STDERR_TAIL_MAX_BYTES, STDERR_TAIL_MAX_LINES},
+    },
+};
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 use support::{request, success};
@@ -316,4 +322,249 @@ fn operator_profile_file_registers_labels_and_reports_them_without_secrets() {
             .code,
         "invalid_configuration"
     );
+}
+
+#[test]
+fn remote_unavailable_carries_bounded_stderr_tail_and_cause_class() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing_remote = temp.path().join("does-not-exist.git");
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
+    let repo = uuid::Uuid::new_v4().to_string();
+    let mut register = request(
+        &repo,
+        "repo.register",
+        json!({
+            "identity": "fixture",
+            "mode": "central",
+            "remote_url": missing_remote,
+            "allow_file_transport": true,
+            "allowed_refs": ["refs/heads/main"],
+            "allowed_target_prefixes": ["refs/heads/aq/"]
+        }),
+    );
+    register.expected_binding_generation = Some(0);
+    success(&service, register);
+
+    // ls-remote against a nonexistent remote via repo.sync.
+    let response = service.execute(request(&repo, "repo.sync", json!({})));
+    let error = response.error.unwrap();
+    assert_eq!(error.code, "remote_unavailable");
+    assert_eq!(error.details["cause_class"], "not_found");
+    assert_eq!(error.details["exit_code"], 128);
+    assert!(error.details["signal"].is_null());
+    let tail = error.details["stderr_tail"].as_str().unwrap();
+    assert!(!tail.is_empty());
+    assert!(tail.len() <= STDERR_TAIL_MAX_BYTES);
+    assert!(tail.lines().count() <= STDERR_TAIL_MAX_LINES);
+    assert_eq!(error.details["stderr_truncated"], false);
+
+    // ref.delete remote observation path (refs.rs) also surfaces details.
+    let del = service.execute(request(
+        &repo,
+        "ref.delete",
+        json!({"ref": "refs/heads/aq/topic", "expected_old": null, "remote": true}),
+    ));
+    let del_error = del.error.unwrap();
+    assert_eq!(del_error.code, "remote_unavailable");
+    assert_eq!(del_error.details["cause_class"], "not_found");
+    assert!(
+        !del_error.details["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Fetch failure (after a successful ls-remote) also surfaces bounded stderr and cause class.
+    let wrapper = temp.path().join("git-fetch-fails");
+    let fake_oid = "a".repeat(40);
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = ls-remote ]; then printf '{fake_oid}\\trefs/heads/main\\n'; exit 0; fi\n if [ \"$arg\" = fetch ]; then printf 'fatal: unable to access \"https://127.0.0.1:1/repo.git/\": Failed to connect to 127.0.0.1 port 1: Connection refused\\n' >&2; exit 128; fi\ndone\nexec '{}' \"$@\"\n",
+            crate::test_git::executable().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut service = service;
+    service.repositories.runner = GitRunner::new(wrapper);
+    let fetch_fail = service.execute(request(&repo, "repo.sync", json!({})));
+    let fetch_error = fetch_fail.error.unwrap();
+    assert_eq!(fetch_error.code, "remote_unavailable");
+    assert_eq!(fetch_error.details["cause_class"], "network");
+    assert_eq!(fetch_error.details["exit_code"], 128);
+    assert!(
+        fetch_error.details["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .contains("Connection refused")
+    );
+}
+
+#[test]
+fn remote_unavailable_redacts_embedded_credentials_tokens_and_known_secrets() {
+    let temp = tempfile::tempdir().unwrap();
+    let token = temp.path().join("token");
+    let profile_secret = format!("prof_{}", uuid::Uuid::new_v4().simple());
+    let url_password = format!("urlpw_{}", uuid::Uuid::new_v4().simple());
+    let query_secret = format!("qtok_{}", uuid::Uuid::new_v4().simple());
+    let bearer_secret = format!("brr_{}", uuid::Uuid::new_v4().simple());
+    let prefixed_token = format!("{}{}", ["gh", "p_"].concat(), uuid::Uuid::new_v4().simple());
+    fs::write(&token, &profile_secret).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
+    service
+        .root
+        .write_json(
+            "credential_profiles.json",
+            &json!({
+                "token": {
+                    "kind": "https_token",
+                    "remote_url": "https://example.test/repo.git",
+                    "token_path": token
+                }
+            }),
+        )
+        .unwrap();
+    let repo = uuid::Uuid::new_v4().to_string();
+    let mut register = request(
+        &repo,
+        "repo.register",
+        json!({
+            "identity": "fixture",
+            "mode": "central",
+            "remote_url": "https://example.test/repo.git",
+            "credential_profile": "token",
+            "allowed_refs": ["refs/heads/main"]
+        }),
+    );
+    register.expected_binding_generation = Some(0);
+    success(&service, register);
+
+    let wrapper = temp.path().join("git-leaky-stderr");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf 'fatal: unable to access \"https://deploy:{url_password}@example.test/repo.git?token={query_secret}\": Could not resolve host: example.test\\n' >&2\nprintf '> Authorization: Bearer {bearer_secret}\\n' >&2\nprintf 'hint: token={prefixed_token} raw=' >&2\ncat '{}' >&2\nprintf '\\n' >&2\nexit 128\n",
+            token.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut service = service;
+    service.repositories.runner = GitRunner::new(wrapper);
+
+    let response = service.execute(request(&repo, "repo.sync", json!({})));
+    let error = response.error.as_ref().unwrap();
+    assert_eq!(error.code, "remote_unavailable");
+    assert_eq!(error.details["cause_class"], "dns");
+    let tail = error.details["stderr_tail"].as_str().unwrap();
+    assert!(tail.contains("[REDACTED]"), "{tail}");
+    assert!(tail.contains("Could not resolve host"), "{tail}");
+
+    let wire = serde_json::to_string(&response).unwrap();
+    let debug = format!("{response:?}");
+    for secret in [
+        &profile_secret,
+        &url_password,
+        &query_secret,
+        &bearer_secret,
+        &prefixed_token,
+    ] {
+        assert!(!wire.contains(secret), "leaked {secret} in wire: {wire}");
+        assert!(!debug.contains(secret), "leaked {secret} in debug: {debug}");
+        assert_tree_has_no_secret(service.root.path(), secret.as_bytes());
+    }
+}
+
+#[test]
+fn remote_child_killed_by_signal_reports_signal_and_cause_class() {
+    let temp = tempfile::tempdir().unwrap();
+    for (sig, expected_class) in [(libc::SIGKILL, "killed"), (libc::SIGALRM, "timeout")] {
+        let wrapper = temp.path().join(format!("git-sig-{sig}"));
+        fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nprintf 'receiving objects...\\n' >&2\nkill -{sig} $$\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut service =
+            crate::service_fixture::open(temp.path().join(format!("state-{sig}"))).unwrap();
+        let repo_id = uuid::Uuid::new_v4().to_string();
+        let mut reg = request(
+            &repo_id,
+            "repo.register",
+            json!({
+                "identity": "fixture",
+                "mode": "central",
+                "remote_url": "https://example.test/repo.git",
+                "allowed_refs": ["refs/heads/main"]
+            }),
+        );
+        reg.expected_binding_generation = Some(0);
+        success(&service, reg);
+        service.repositories.runner = GitRunner::new(wrapper);
+
+        let response = service.execute(request(&repo_id, "repo.sync", json!({})));
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "remote_unavailable");
+        assert_eq!(error.details["cause_class"], expected_class);
+        assert_eq!(error.details["signal"], sig);
+        assert!(error.details["exit_code"].is_null());
+        assert!(
+            error.details["stderr_tail"]
+                .as_str()
+                .unwrap()
+                .contains("receiving objects...")
+        );
+    }
+}
+
+#[test]
+fn remote_unavailable_truncates_oversized_stderr_to_configured_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
+    let repo = uuid::Uuid::new_v4().to_string();
+    let mut register = request(
+        &repo,
+        "repo.register",
+        json!({
+            "identity": "fixture",
+            "mode": "central",
+            "remote_url": "https://example.test/repo.git",
+            "allowed_refs": ["refs/heads/main"]
+        }),
+    );
+    register.expected_binding_generation = Some(0);
+    success(&service, register);
+
+    let wrapper = temp.path().join("git-oversized-stderr");
+    let padding = "p".repeat(120);
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ni=1\nwhile [ \"$i\" -le 80 ]; do\n printf 'line-%03d {padding}\\n' \"$i\" >&2\n i=$((i + 1))\ndone\nprintf 'fatal: unable to access \"https://example.test/repo.git/\": Connection refused FINAL-TAIL-LINE\\n' >&2\nexit 128\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut service = service;
+    service.repositories.runner = GitRunner::new(wrapper);
+
+    let response = service.execute(request(&repo, "repo.sync", json!({})));
+    let error = response.error.unwrap();
+    assert_eq!(error.code, "remote_unavailable");
+    assert_eq!(error.details["cause_class"], "network");
+    assert_eq!(error.details["exit_code"], 128);
+    assert_eq!(error.details["stderr_truncated"], true);
+    let tail = error.details["stderr_tail"].as_str().unwrap();
+    assert!(tail.len() <= STDERR_TAIL_MAX_BYTES, "len={}", tail.len());
+    assert!(
+        tail.lines().count() <= STDERR_TAIL_MAX_LINES,
+        "lines={}",
+        tail.lines().count()
+    );
+    assert!(tail.contains("FINAL-TAIL-LINE"), "{tail}");
+    assert!(!tail.contains("line-001"), "{tail}");
 }

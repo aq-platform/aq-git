@@ -277,7 +277,7 @@ impl RepositoryManager {
         binding: &Binding,
         args: &[String],
         timeout: std::time::Duration,
-    ) -> Result<crate::git::GitOutput> {
+    ) -> Result<crate::git::credentials::RemoteOutput> {
         let auth = crate::git::credentials::RemoteAuth::load(
             &self.root,
             self.credential_profiles.as_deref(),
@@ -292,10 +292,7 @@ impl RepositoryManager {
     fn remote_git(&self, binding: &Binding, args: Vec<String>) -> Result<Vec<u8>> {
         let out = self.remote_run(binding, &args, self.runner.limits.timeout)?;
         if !out.status.success() {
-            return Err(Error::new(
-                "remote_unavailable",
-                "Remote Git command failed",
-            ));
+            return Err(out.unavailable_error("Remote Git command failed"));
         }
         Ok(out.stdout)
     }

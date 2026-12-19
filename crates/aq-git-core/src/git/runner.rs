@@ -471,9 +471,9 @@ impl GitRunner {
         (cwd, args): (&Path, &[String]),
         auth: &super::credentials::RemoteAuth,
         timeout: Duration,
-    ) -> Result<GitOutput> {
+    ) -> Result<super::credentials::RemoteOutput> {
         let args = auth.arguments(args);
-        let output = self.run_internal(
+        let (output, helper_nonce) = self.run_internal_with_nonce(
             cwd,
             &args,
             RunOptions {
@@ -481,7 +481,7 @@ impl GitRunner {
                 ..RunOptions::new(timeout)
             },
         )?;
-        auth.finish(output)
+        auth.finish(output, helper_nonce)
     }
 }
 /// Counts allocated managed bytes without following symlinks. Stops as soon as the budget is exceeded.
