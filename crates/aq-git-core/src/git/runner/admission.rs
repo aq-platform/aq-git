@@ -1,5 +1,4 @@
 use super::*;
-pub const MAX_CHILD_WAITERS: usize = 64;
 #[derive(Default)]
 pub(super) struct Admission {
     next_ticket: u64,
@@ -11,7 +10,11 @@ struct WaitTicket {
     deadline: Instant,
 }
 impl Counters {
-    pub(super) fn acquire_child(&self, limit: usize, deadline: Instant) -> Result<()> {
+    pub(super) fn acquire_child(
+        &self,
+        (limit, max_waiters): (usize, usize),
+        deadline: Instant,
+    ) -> Result<()> {
         if limit == 0 {
             return Err(Error::new(
                 "invalid_configuration",
@@ -28,7 +31,7 @@ impl Counters {
         if admission.queue.is_empty() && self.try_acquire_child(limit) {
             return Ok(());
         }
-        if admission.queue.len() >= MAX_CHILD_WAITERS {
+        if max_waiters != 0 && admission.queue.len() >= max_waiters {
             return Err(Error::new("overloaded", "Git child wait queue is full"));
         }
         let ticket = admission.enqueue();

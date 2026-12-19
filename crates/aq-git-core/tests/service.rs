@@ -264,3 +264,59 @@ fn service_health_reports_spawn_failure_and_metrics_do_not_spawn() {
             .contains(&json!("service.health"))
     );
 }
+#[test]
+fn startup_clears_stale_ref_locks_in_every_pool() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(temp.path().join("state")).unwrap();
+    let pool = root
+        .path()
+        .join(format!("repositories/{}/objects.git", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(pool.join("refs/heads")).unwrap();
+    let stale = [
+        "packed-refs.lock",
+        "packed-refs.new",
+        "refs/heads/main.lock",
+    ];
+    for name in stale.iter().chain(&["refs/heads/main"]) {
+        std::fs::write(pool.join(name), "").unwrap();
+    }
+    let _service =
+        RepositoryService::from_state_root_with_git(root, crate::test_git::executable().into())
+            .unwrap();
+    assert!(stale.iter().all(|name| !pool.join(name).exists()));
+    assert!(pool.join("refs/heads/main").exists());
+}
+#[test]
+fn admission_limits_come_from_git_limits_with_defaults() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = crate::service_fixture::open(temp.path().join("default")).unwrap();
+    let limits = &service.capabilities()["limits"];
+    assert_eq!(
+        (
+            limits["concurrent_reads"].clone(),
+            limits["git_child_waiters"].clone()
+        ),
+        (json!(32), json!(64))
+    );
+    assert_eq!(service.repositories.heavy_budget.limit(), 4);
+    let root = StateRoot::open(temp.path().join("configured")).unwrap();
+    root.write_json(
+        "git_limits.json",
+        &json!({"max_read_requests":2,"max_child_waiters":3,"max_heavy_operations":1}),
+    )
+    .unwrap();
+    let service =
+        RepositoryService::from_state_root_with_git(root, crate::test_git::executable().into())
+            .unwrap();
+    let limits = &service.capabilities()["limits"];
+    assert_eq!(
+        (
+            limits["concurrent_reads"].clone(),
+            limits["git_child_waiters"].clone()
+        ),
+        (json!(2), json!(3))
+    );
+    let heavy = &service.repositories.heavy_budget;
+    let _held = heavy.acquire().unwrap();
+    assert_eq!(heavy.acquire().err().unwrap().code, "overloaded");
+}

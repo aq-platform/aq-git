@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 /// Shared execution budget: coalesced callers do not consume additional slots.
+/// A limit of 0 means no limit.
 pub struct HeavyBudget {
     limit: usize,
     active: AtomicUsize,
@@ -21,7 +22,7 @@ impl HeavyBudget {
     pub fn acquire(self: &Arc<Self>) -> Result<HeavyPermit> {
         let mut active = self.active.load(Ordering::Acquire);
         loop {
-            if active >= self.limit {
+            if self.limit != 0 && active >= self.limit {
                 return Err(Error::new(
                     "overloaded",
                     "heavy operation execution budget exhausted",

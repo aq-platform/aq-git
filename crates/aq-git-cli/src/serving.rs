@@ -124,8 +124,9 @@ async fn serve(
         let stop = stop_index.clone();
         tokio::task::spawn_blocking(move || warm_index(service, stop))
     };
-    let connections = Arc::new(tokio::sync::Semaphore::new(64));
-    let admission = Admission::new();
+    let limits = service.repositories.runner.limits();
+    let connections = super::socket::semaphore(limits.max_connections);
+    let admission = Admission::new(limits);
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -358,7 +359,8 @@ mod tests {
             .to_path_buf();
         let serving = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            serve_connection(stream, service, Admission::new()).await;
+            let admission = Admission::new(service.repositories.runner.limits());
+            serve_connection(stream, service, admission).await;
         });
         let request = decode_request(
             br#"{"protocol_version":1,"request_id":"restarted","operation":"capabilities","params":{}}"#,

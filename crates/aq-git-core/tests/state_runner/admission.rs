@@ -167,7 +167,7 @@ fn child_wait_queue_has_a_fixed_sixty_four_request_bound() {
     let runner = gated_runner(temp.path(), 1);
     let (held, gate) = start_held(&runner, temp.path());
     let mut jobs = Vec::new();
-    for _ in 0..aq_git_core::git::MAX_CHILD_WAITERS {
+    for _ in 0..GitLimits::default().max_child_waiters {
         let run = runner.clone();
         let cwd = temp.path().to_path_buf();
         jobs.push(std::thread::spawn(move || {

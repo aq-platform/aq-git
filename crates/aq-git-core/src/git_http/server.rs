@@ -383,14 +383,19 @@ impl Shared {
         Ok(prepared.command)
     }
 
-    fn watchdog(&self, pid: u32, timed_out: Arc<AtomicBool>) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    fn watchdog(
+        &self,
+        pid: u32,
+        timed_out: Arc<AtomicBool>,
+        stop: libc::c_int,
+    ) -> (mpsc::Sender<()>, JoinHandle<()>) {
         let (done, wait) = mpsc::channel::<()>();
         let timeout = Duration::from_secs(self.limits.git_timeout_secs);
         let handle = std::thread::spawn(move || {
             if wait.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
                 timed_out.store(true, Ordering::SeqCst);
                 unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
+                    libc::killpg(pid as i32, stop);
                 }
             }
         });
@@ -398,18 +403,19 @@ impl Shared {
     }
 
     /// Runs a Git child to completion, feeding it `input` and buffering at most `max_out` bytes.
+    /// `stop` is the signal sent to its process group on a failure; the child is always waited for.
     fn run_buffered(
         &self,
         mut command: std::process::Command,
         input: &mut (dyn Read + Send),
-        max_out: usize,
+        (max_out, stop): (usize, libc::c_int),
     ) -> Result<Run> {
         let mut child = command
             .spawn()
             .map_err(|e| Error::new("git_spawn", format!("could not start Git: {e}")))?;
         let pid = child.id();
         let timed_out = Arc::new(AtomicBool::new(false));
-        let (done, watchdog) = self.watchdog(pid, timed_out.clone());
+        let (done, watchdog) = self.watchdog(pid, timed_out.clone(), stop);
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -421,7 +427,7 @@ impl Shared {
                 drop(stdin);
                 if copied.is_err() {
                     unsafe {
-                        libc::killpg(pid as i32, libc::SIGKILL);
+                        libc::killpg(pid as i32, stop);
                     }
                 }
             });
@@ -438,7 +444,7 @@ impl Shared {
             let limit = buffer.len() > max_out;
             if limit {
                 unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
+                    libc::killpg(pid as i32, stop);
                 }
             }
             let _ = std::io::copy(&mut stdout, &mut std::io::sink());
@@ -473,7 +479,11 @@ impl Shared {
         let _lease = crate::git::read_with_deadline(&lifecycle)?;
         let pool = self.prepare(grant)?;
         let command = self.command(grant, &pool, PackRpc::Advertise(service))?;
-        let run = self.run_buffered(command, &mut std::io::empty(), self.max_output())?;
+        let run = self.run_buffered(
+            command,
+            &mut std::io::empty(),
+            (self.max_output(), libc::SIGKILL),
+        )?;
         if !run.success || run.incomplete() {
             return Err(failure("advertising refs", &run));
         }
@@ -540,7 +550,7 @@ impl Shared {
             .map_err(|e| HttpError::new(500, format!("git_spawn: {e}")))?;
         let pid = child.id();
         let timed_out = Arc::new(AtomicBool::new(false));
-        let (done, watchdog) = self.watchdog(pid, timed_out.clone());
+        let (done, watchdog) = self.watchdog(pid, timed_out.clone(), libc::SIGKILL);
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -609,7 +619,9 @@ impl Shared {
             let approved = self.approved_push(grant, &scope)?;
             command.env(APPROVED_SOURCE_ENV, approved);
         }
-        let run = self.run_buffered(command, &mut body, self.max_output());
+        // receive-pack writes refs: SIGTERM lets Git remove its lock files.
+        let _writer = crate::git::ref_locks::LiveWriter::enter(&pool);
+        let run = self.run_buffered(command, &mut body, (self.max_output(), libc::SIGTERM));
         drop(body);
         let run = run?;
         if exceeded.load(Ordering::SeqCst) {

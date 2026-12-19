@@ -1,3 +1,4 @@
+use super::super::ref_locks;
 use super::pipes::{ChildNotification, OwnedChild, PipePump};
 use super::*;
 pub(super) struct RunOptions<'a> {
@@ -27,6 +28,8 @@ impl RunOptions<'_> {
 #[derive(Clone, Copy)]
 pub(super) struct ExecutionBudget<'a> {
     pub(super) deadline: Instant,
+    /// False for a local ref update: it runs until Git exits, so no deadline tears it.
+    pub(super) stop_at_deadline: bool,
     pub(super) timeout_code: &'static str,
     pub(super) disk_budget: Option<(&'a Path, u64)>,
 }
@@ -52,6 +55,7 @@ impl<'a> ExecutionBudget<'a> {
         }
         Ok(Self {
             deadline,
+            stop_at_deadline: true,
             timeout_code,
             disk_budget,
         })
@@ -92,10 +96,14 @@ impl GitRunner {
         args: &[impl AsRef<std::ffi::OsStr>],
         options: RunOptions<'_>,
     ) -> Result<(GitOutput, Option<[u8; 16]>)> {
-        let budget = ExecutionBudget::new(
+        let mut budget = ExecutionBudget::new(
             options.timeout.min(self.limits.timeout),
             options.disk_budget,
         )?;
+        let subcommand = subcommand(args);
+        let writes_refs = subcommand.is_some_and(|name| ref_locks::REF_WRITERS.contains(&name));
+        // update-ref has all its input and only local disk work; the deadline bounds admission only.
+        budget.stop_at_deadline = subcommand != Some("update-ref");
         self.validate_input(&options, args)?;
         let deadline = budget.deadline;
         let c = &self.counters;
@@ -111,15 +119,19 @@ impl GitRunner {
                 "Git deadline expired during storage preflight",
             ));
         }
-        c.acquire_child(self.limits.max_children, deadline)?;
+        c.acquire_child(
+            (self.limits.max_children, self.limits.max_child_waiters),
+            deadline,
+        )?;
         let _slot = Slot(c, Instant::now());
+        let _writer = writes_refs.then(|| ref_locks::LiveWriter::enter(cwd));
         if Instant::now() >= deadline {
             return Err(Error::new(
                 "deadline_exceeded",
                 "request deadline expired after Git admission",
             ));
         }
-        let (owner, nonce) = self.spawn_child(cwd, args, (&options, deadline))?;
+        let (owner, nonce) = self.spawn_child(cwd, args, (&options, deadline, writes_refs))?;
         let output = self.collect_output(owner, nonce, (options, budget))?;
         Ok((output, nonce))
     }
@@ -149,7 +161,7 @@ impl GitRunner {
         &self,
         cwd: &Path,
         args: &[impl AsRef<std::ffi::OsStr>],
-        (options, deadline): (&RunOptions<'_>, Instant),
+        (options, deadline, writes_refs): (&RunOptions<'_>, Instant, bool),
     ) -> Result<(OwnedChild, Option<[u8; 16]>)> {
         let prepared = self.command(args, options.disk_budget.map(|(_, limit)| limit))?;
         let helper_nonce = prepared.helper_nonce;
@@ -180,7 +192,7 @@ impl GitRunner {
             .spawn()
             .map_err(|_| Error::new("git_spawn", "could not spawn configured Git executable"))?;
         self.counters.spawns.fetch_add(1, Ordering::Relaxed);
-        Ok((OwnedChild::new(child), helper_nonce))
+        Ok((OwnedChild::new(child, writes_refs), helper_nonce))
     }
     fn collect_output(
         &self,
@@ -240,6 +252,20 @@ impl GitRunner {
         }
         Ok(())
     }
+}
+/// The Git subcommand: the first argument that is neither an option nor an option's value.
+fn subcommand(args: &[impl AsRef<std::ffi::OsStr>]) -> Option<&str> {
+    let mut args = args.iter().map(|arg| arg.as_ref().to_str());
+    while let Some(arg) = args.next() {
+        match arg? {
+            "-c" | "-C" => {
+                args.next();
+            }
+            arg if arg.starts_with('-') => {}
+            arg => return Some(arg),
+        }
+    }
+    None
 }
 fn validate_override(key: &str, value: &str) -> Result<()> {
     if ![

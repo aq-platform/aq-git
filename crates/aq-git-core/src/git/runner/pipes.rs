@@ -4,14 +4,17 @@ pub(super) struct OwnedChild {
     child: Option<std::process::Child>,
     pub(super) pid: i32,
     group_stopped: bool,
+    /// Writes refs: stopped with SIGTERM, so Git removes its lock files, never SIGKILL.
+    writes_refs: bool,
 }
 impl OwnedChild {
-    pub(super) fn new(child: std::process::Child) -> Self {
+    pub(super) fn new(child: std::process::Child, writes_refs: bool) -> Self {
         let pid = child.id() as i32;
         Self {
             child: Some(child),
             pid,
             group_stopped: false,
+            writes_refs,
         }
     }
     fn exited(&self) -> Result<bool> {
@@ -37,7 +40,12 @@ impl OwnedChild {
     fn stop_group(&mut self) {
         if !self.group_stopped {
             unsafe {
-                libc::kill(-self.pid, libc::SIGKILL);
+                let signal = if self.writes_refs {
+                    libc::SIGTERM
+                } else {
+                    libc::SIGKILL
+                };
+                libc::kill(-self.pid, signal);
             }
             self.group_stopped = true;
         }
@@ -212,7 +220,8 @@ impl<'a> PipePump<'a> {
         notification: &ChildNotification,
         (budget, next_disk_check): (ExecutionBudget<'_>, &mut Instant),
     ) -> Result<bool> {
-        if Instant::now() >= budget.deadline {
+        let deadline = budget.stop_at_deadline.then_some(budget.deadline);
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Error::new(
                 budget.timeout_code,
                 "Git command exceeded its execution deadline",
@@ -226,10 +235,10 @@ impl<'a> PipePump<'a> {
         if self.write_input()? {
             return Ok(false);
         }
-        let wake = if budget.disk_budget.is_some() {
-            budget.deadline.min(*next_disk_check)
-        } else {
-            budget.deadline
+        let wake = match (deadline, budget.disk_budget.is_some()) {
+            (Some(deadline), true) => Some(deadline.min(*next_disk_check)),
+            (None, true) => Some(*next_disk_check),
+            (deadline, false) => deadline,
         };
         self.poll(notification, wake)?;
         Ok(false)
@@ -276,7 +285,7 @@ impl<'a> PipePump<'a> {
         }
         Ok(false)
     }
-    fn poll(&self, notification: &ChildNotification, wake: Instant) -> Result<()> {
+    fn poll(&self, notification: &ChildNotification, wake: Option<Instant>) -> Result<()> {
         let mut poll = [
             libc::pollfd {
                 fd: notification.fd(),
@@ -299,16 +308,18 @@ impl<'a> PipePump<'a> {
                 revents: 0,
             },
         ];
-        let remaining = wake.saturating_duration_since(Instant::now());
-        let timeout = libc::timespec {
-            tv_sec: remaining.as_secs().min(i64::MAX as u64) as libc::time_t,
-            tv_nsec: remaining.subsec_nanos() as libc::c_long,
-        };
+        let timeout = wake.map(|wake| {
+            let remaining = wake.saturating_duration_since(Instant::now());
+            libc::timespec {
+                tv_sec: remaining.as_secs().min(i64::MAX as u64) as libc::time_t,
+                tv_nsec: remaining.subsec_nanos() as libc::c_long,
+            }
+        });
         let result = unsafe {
             libc::ppoll(
                 poll.as_mut_ptr(),
                 poll.len() as libc::nfds_t,
-                &timeout,
+                timeout.as_ref().map_or(std::ptr::null(), |t| t),
                 std::ptr::null(),
             )
         };
