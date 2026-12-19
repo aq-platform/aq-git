@@ -83,6 +83,15 @@ impl GitRunner {
         args: &[impl AsRef<std::ffi::OsStr>],
         options: RunOptions<'_>,
     ) -> Result<GitOutput> {
+        self.run_internal_with_nonce(cwd, args, options)
+            .map(|(output, _)| output)
+    }
+    pub(super) fn run_internal_with_nonce(
+        &self,
+        cwd: &Path,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        options: RunOptions<'_>,
+    ) -> Result<(GitOutput, Option<[u8; 16]>)> {
         let budget = ExecutionBudget::new(
             options.timeout.min(self.limits.timeout),
             options.disk_budget,
@@ -111,7 +120,8 @@ impl GitRunner {
             ));
         }
         let (owner, nonce) = self.spawn_child(cwd, args, (&options, deadline))?;
-        self.collect_output(owner, nonce, (options, budget))
+        let output = self.collect_output(owner, nonce, (options, budget))?;
+        Ok((output, nonce))
     }
     fn validate_input(
         &self,

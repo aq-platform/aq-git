@@ -368,10 +368,7 @@ impl RepositoryService {
             Duration::from_secs(300),
         )?;
         if !advertised.status.success() {
-            return Err(Error::new(
-                "remote_unavailable",
-                "authoritative target could not be observed",
-            ));
+            return Err(advertised.unavailable_error("authoritative target could not be observed"));
         }
         if advertised.stdout.is_empty() {
             return Ok(("0".repeat(40), chrono::Utc::now().to_rfc3339()));
@@ -389,10 +386,7 @@ impl RepositoryService {
             .repositories
             .remote_run(b, &args, Duration::from_secs(300))?;
         if !output.status.success() {
-            return Err(Error::new(
-                "remote_unavailable",
-                "authoritative target could not be observed",
-            ));
+            return Err(output.unavailable_error("authoritative target could not be observed"));
         }
         let oid = String::from_utf8_lossy(&self.repositories.git(
             &p.repository_id,
@@ -432,10 +426,7 @@ impl RepositoryService {
             Duration::from_secs(300),
         )?;
         if !advertised.status.success() {
-            return Err(Error::new(
-                "remote_unavailable",
-                "authoritative target could not be observed",
-            ));
+            return Err(advertised.unavailable_error("authoritative target could not be observed"));
         }
         if advertised.stdout.is_empty() {
             return Ok(None);
@@ -456,10 +447,7 @@ impl RepositoryService {
             .repositories
             .remote_run(b, &args, Duration::from_secs(300))?;
         if !output.status.success() {
-            return Err(Error::new(
-                "remote_unavailable",
-                "authoritative target could not be observed",
-            ));
+            return Err(output.unavailable_error("authoritative target could not be observed"));
         }
         let fetched = String::from_utf8_lossy(&self.repositories.git(
             repo,
@@ -580,9 +568,11 @@ impl RepositoryService {
                     if error.code == "remote_auth_failed" {
                         return Err(error);
                     }
-                    return Ok(
-                        json!({"target_operation_id":target_id,"outcome":"indeterminate","observation_error":"remote_unavailable","historical_remote_effect":"unknown"}),
-                    );
+                    let mut result = json!({"target_operation_id":target_id,"outcome":"indeterminate","observation_error":"remote_unavailable","historical_remote_effect":"unknown"});
+                    if error.details.is_object() {
+                        result["observation_error_details"] = error.details;
+                    }
+                    return Ok(result);
                 }
             }
         };
@@ -690,18 +680,18 @@ fn absent(oid: &str) -> bool {
 
 fn validate_target_advertisement(bytes: &[u8], expected: &str) -> Result<String> {
     // Never interpret a malformed advertisement as an absent target.
-    let advertisement = std::str::from_utf8(bytes)
-        .map_err(|_| Error::new("remote_unavailable", "Invalid target advertisement"))?;
+    let invalid = || {
+        Error::new("remote_unavailable", "Invalid target advertisement")
+            .details(crate::git::remote_failure::protocol_failure_details())
+    };
+    let advertisement = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     let mut lines = advertisement.lines();
     let (oid, target) = lines
         .next()
         .and_then(|line| line.split_once('\t'))
-        .ok_or_else(|| Error::new("remote_unavailable", "Invalid target advertisement"))?;
+        .ok_or_else(invalid)?;
     if target != expected || lines.next().is_some() {
-        return Err(Error::new(
-            "remote_unavailable",
-            "Invalid target advertisement",
-        ));
+        return Err(invalid());
     }
     operations::oid(&ObjectId {
         algorithm: "sha1".into(),

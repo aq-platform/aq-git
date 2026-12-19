@@ -156,6 +156,18 @@ Central bindings may list `allowed_target_prefixes`, branch namespaces such as `
 
 `remote_auth_failed` means authentication, remote authorization or SSH host verification failed. Messages omit credential material and raw remote diagnostics. GitHub can hide inaccessible repositories as “repository not found”; this response is classified as authentication/access failure. Other transport failures remain `remote_unavailable` before dispatch or `operation_indeterminate` after dispatch.
 
+When a remote Git child (`ls-remote`, `fetch`, `push`) fails, `remote_unavailable` (and `remote_auth_failed` / `operation_indeterminate` on a failed remote child, plus additive `observation_error_details` on indeterminate reconciliation or preflight observation failures) populates additive diagnostic fields in `error.details`:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `cause_class` | string | Stable machine-readable failure class derived from exit status/signal and sanitized stderr: `auth_failed`, `not_found`, `network`, `dns`, `tls`, `timeout`, `killed`, `protocol`, or `unknown`. |
+| `exit_code` | integer (optional) | Process exit status when the child exited normally. |
+| `signal` | integer (optional) | Terminating POSIX signal number when the child was killed by a signal (for example `9` for SIGKILL/OOM -> `killed`, `14` for SIGALRM -> `timeout`). |
+| `stderr_tail` | string | Bounded tail of stderr (at most 20 lines and 2048 bytes, UTF-8 lossy, ANSI/control characters stripped), redacted before storage or return: URL userinfo, sensitive query parameters, Authorization/token headers, key/value secrets, known token shapes, PEM private keys, spawn-helper nonces, and all secret material/paths known to the credential layer are replaced with `[REDACTED]`. Raw stderr is never logged or returned. |
+| `stderr_truncated` | boolean | `true` when lines or bytes were dropped from the start of stderr to enforce the tail bound. |
+
+Existing error codes (`remote_unavailable` -> CLI exit code `4`, `operation_indeterminate` -> `5`) and retry advice are unchanged, and consumers that ignore the additive detail fields remain compatible.
+
 An authentication error before publication dispatch has retry advice `manual` and a terminal failed journal. Correct configuration, then use a new operation ID. An authentication error after dispatch has `details.remote_effect_unknown=true`, `details.dispatched=true`, retry advice `reconcile_first`, and a pending journal. The target stays held: restore access and reconcile or explicitly resolve it before another publication. The error alone does not establish that a dispatched operation had no remote effect.
 
 [Authenticated registration](../protocol/v1/examples/repo-register-authenticated.request.json), [branch creation](../protocol/v1/examples/publish-new-branch.request.json), and [dispatched authentication failure](../protocol/v1/examples/errors/remote-auth-dispatched.json) are additive v1 fixtures. Existing unauthenticated registration and existing-branch fixtures remain valid.

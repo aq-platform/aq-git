@@ -191,9 +191,14 @@ impl PublicationAttempt<'_> {
                 self.reject_preflight(publication, "remote_auth_failed")?;
                 return Err(error);
             }
-            Err(_) => {
+            Err(error) => {
+                let mut result = json!({"outcome": "rejected", "reason": "preflight_observation_unavailable", "dispatched": false});
+                if error.details.is_object() {
+                    result["observation_error_details"] = error.details;
+                }
                 return self
-                    .reject_preflight(publication, "preflight_observation_unavailable")
+                    .service
+                    .finish_publication(publication, "rejected", result)
                     .map(Some);
             }
         };
@@ -425,9 +430,10 @@ impl PublicationAttempt<'_> {
                 publication.state = "indeterminate".into();
                 self.service.save_publication(publication)?;
                 if error.code == "remote_auth_failed" {
-                    return Err(
-                        error.details(json!({"remote_effect_unknown":true,"dispatched":true}))
-                    );
+                    return Err(merge_details(
+                        error,
+                        json!({"remote_effect_unknown":true,"dispatched":true}),
+                    ));
                 }
                 return Err(Error::new(
                     "operation_indeterminate",
@@ -440,7 +446,7 @@ impl PublicationAttempt<'_> {
     fn acknowledge(
         &self,
         publication: &mut PublicationRecord,
-        output: crate::git::GitOutput,
+        output: crate::git::credentials::RemoteOutput,
     ) -> Result<Value> {
         if let Some((flag, class)) = acknowledgement_flag(publication, &output.stdout) {
             let applied = applied_update(flag, publication);
@@ -464,10 +470,14 @@ impl PublicationAttempt<'_> {
         }
         publication.state = "indeterminate".into();
         self.service.save_publication(publication)?;
-        Err(Error::new(
+        let error = Error::new(
             "operation_indeterminate",
             "push did not provide an unambiguous target acknowledgement",
-        ))
+        );
+        Err(match output.failure {
+            Some(failure) => error.details(failure.to_details()),
+            None => error,
+        })
     }
 }
 fn acknowledgement_flag(
@@ -541,6 +551,18 @@ fn flag_for_target(
         RejectionClass::Unknown
     };
     Some((flag[0], class))
+}
+
+fn merge_details(mut error: Error, extra: Value) -> Error {
+    let mut map = match error.details {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    if let Value::Object(extra_map) = extra {
+        map.extend(extra_map);
+    }
+    error.details = Value::Object(map);
+    error
 }
 
 fn lfs_push_https_required() -> Error {

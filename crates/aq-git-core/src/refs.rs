@@ -72,9 +72,16 @@ fn check_lease(side: &str, observed: Option<&str>, expected: Option<&str>) -> Re
     Ok(())
 }
 
-fn delete_push_error(error: Error) -> Error {
+fn delete_push_error(mut error: Error) -> Error {
     if error.code == "remote_auth_failed" {
-        return error.details(json!({"remote_effect_unknown": true, "dispatched": true}));
+        let mut map = match error.details {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        map.insert("remote_effect_unknown".into(), json!(true));
+        map.insert("dispatched".into(), json!(true));
+        error.details = Value::Object(map);
+        return error;
     }
     // A replay observes the remote first, so retrying the same operation is safe.
     Error::new(
@@ -83,7 +90,10 @@ fn delete_push_error(error: Error) -> Error {
     )
 }
 
-fn check_delete_reply(name: &str, output: &crate::git::GitOutput) -> Result<&'static str> {
+fn check_delete_reply(
+    name: &str,
+    output: &crate::git::credentials::RemoteOutput,
+) -> Result<&'static str> {
     // Git prints a rejected deletion as `(delete):<ref>`.
     let expected_refspec = [format!(":{name}"), format!("(delete):{name}")];
     let flags: Vec<u8> = output
@@ -104,18 +114,30 @@ fn check_delete_reply(name: &str, output: &crate::git::GitOutput) -> Result<&'st
             "remote rejected the deletion; the branch head moved",
         )
         .details(json!({"side":"remote"}))),
-        _ => Err(Error::new(
-            "operation_indeterminate",
-            "push did not provide an unambiguous deletion acknowledgement",
-        )),
+        _ => {
+            let error = Error::new(
+                "operation_indeterminate",
+                "push did not provide an unambiguous deletion acknowledgement",
+            );
+            Err(match &output.failure {
+                Some(failure) => error.details(failure.to_details()),
+                None => error,
+            })
+        }
     }
 }
 
-fn parse_advertised_ref(advertised: crate::git::GitOutput, name: &str) -> Result<Option<String>> {
-    let unavailable = || Error::new("remote_unavailable", "remote ref could not be observed");
+fn parse_advertised_ref(
+    advertised: crate::git::credentials::RemoteOutput,
+    name: &str,
+) -> Result<Option<String>> {
     if !advertised.status.success() {
-        return Err(unavailable());
+        return Err(advertised.unavailable_error("remote ref could not be observed"));
     }
+    let unavailable = || {
+        Error::new("remote_unavailable", "remote ref could not be observed")
+            .details(crate::git::remote_failure::protocol_failure_details())
+    };
     if advertised.stdout.is_empty() {
         return Ok(None);
     }

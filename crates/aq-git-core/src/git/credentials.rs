@@ -1,5 +1,8 @@
 //! Administrator-owned, file-backed credentials. Never serialize credential material.
-use super::GitOutput;
+use super::{
+    GitOutput,
+    remote_failure::{RemoteFailure, RemoteFailureClass},
+};
 use crate::{Error, Result, repository::Binding, state::StateRoot};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -15,9 +18,27 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
     sync::Arc,
 };
+
+/// Sanitized output of a remote Git child. Raw stderr is never exposed to callers.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) failure: Option<RemoteFailure>,
+}
+
+impl RemoteOutput {
+    pub(crate) fn unavailable_error(&self, message: impl Into<String>) -> Error {
+        let error = Error::new("remote_unavailable", message);
+        match &self.failure {
+            Some(failure) => error.details(failure.to_details()),
+            None => error,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -41,6 +62,7 @@ pub(crate) struct RemoteAuth {
     https_token: Option<Arc<File>>,
     config: Vec<String>,
     material: Vec<u8>,
+    extra_redactions: Vec<Vec<u8>>,
 }
 fn invalid() -> Error {
     Error::new(
@@ -262,6 +284,7 @@ impl RemoteAuth {
             https_token: None,
             config: vec!["http.followRedirects=false".into()],
             material: Vec::new(),
+            extra_redactions: Vec::new(),
         };
         let Some(name) = &binding.credential_profile else {
             if binding
@@ -302,6 +325,7 @@ impl RemoteAuth {
             Profile::GithubApp { token_dir } => {
                 let (host, path) = https_scope(url)?;
                 let material = app_token(token_dir, &binding.repository_id, url)?;
+                auth.record_path_redaction(token_dir);
                 auth.use_https_token(material, host, path)?;
             }
             Profile::HttpsToken {
@@ -312,14 +336,24 @@ impl RemoteAuth {
                     return Err(invalid());
                 }
                 let (host, path) = https_scope(url)?;
+                auth.record_path_redaction(token_path);
                 auth.use_https_token(read_token(token_path)?, host, path)?;
             }
         }
         Ok(auth)
     }
+    fn record_path_redaction(&mut self, path: &Path) {
+        if let Some(text) = path.to_str()
+            && !text.is_empty()
+        {
+            self.extra_redactions.push(text.as_bytes().to_vec());
+        }
+    }
     fn use_ssh_key(&mut self, private_key_path: &Path, known_hosts_path: &Path) -> Result<()> {
         self.material = read_file(private_key_path, true)?;
         read_file(known_hosts_path, false)?;
+        self.record_path_redaction(private_key_path);
+        self.record_path_redaction(known_hosts_path);
         let known_hosts_option = format!(
             "UserKnownHostsFile=\"{}\"",
             path_text(known_hosts_path)?
@@ -384,30 +418,35 @@ impl RemoteAuth {
             .chain(args.iter().cloned())
             .collect()
     }
-    pub(crate) fn finish(&self, mut output: GitOutput) -> Result<GitOutput> {
-        let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        let denied = [
-            "permission denied (",
-            "authentication failed",
-            "host key verification failed",
-            "remote host identification has changed",
-            "could not read username",
-            "could not read password",
-            "http basic: access denied",
-            "requested url returned error: 401",
-            "requested url returned error: 403",
-            "repository not found",
-        ]
-        .iter()
-        .any(|text| diagnostic.contains(text));
-        if !output.status.success() && denied {
-            return Err(Error::new(
-                "remote_auth_failed",
-                "Remote authentication or host verification failed",
-            ));
+    fn redaction_secrets(&self) -> Vec<Vec<u8>> {
+        let mut secrets = self.extra_redactions.clone();
+        if !self.material.is_empty() {
+            secrets.push(self.material.clone());
+            // For single-line tokens, also redact Basic auth base64 and percent-encoded variants.
+            if !self.material.contains(&b'\n') && !self.material.contains(&b'\r') {
+                secrets.push(encode_base64(&self.material).into_bytes());
+                let mut with_user = b"x-access-token:".to_vec();
+                with_user.extend_from_slice(&self.material);
+                secrets.push(encode_base64(&with_user).into_bytes());
+                let mut empty_user = b":".to_vec();
+                empty_user.extend_from_slice(&self.material);
+                secrets.push(encode_base64(&empty_user).into_bytes());
+                let encoded = percent_encode(&self.material);
+                if encoded.as_bytes() != self.material.as_slice() {
+                    secrets.push(encoded.into_bytes());
+                }
+            }
         }
-        // Remote diagnostic text is never part of any response, journal or debug output.
-        output.stderr.clear();
+        if let Some(ssh) = &self.ssh_command {
+            secrets.push(ssh.as_bytes().to_vec());
+        }
+        secrets
+    }
+    pub(crate) fn finish(
+        &self,
+        mut output: GitOutput,
+        helper_nonce: Option<[u8; 16]>,
+    ) -> Result<RemoteOutput> {
         // Defense in depth for a helper/remote that echoes credential material to stdout.
         if !self.material.is_empty() {
             for secret in self
@@ -428,8 +467,87 @@ impl RemoteAuth {
                 }
             }
         }
-        Ok(output)
+        if output.status.success() {
+            output.stderr.clear();
+            return Ok(RemoteOutput {
+                status: output.status,
+                stdout: output.stdout,
+                failure: None,
+            });
+        }
+        let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        let denied = [
+            "permission denied (",
+            "authentication failed",
+            "host key verification failed",
+            "remote host identification has changed",
+            "could not read username",
+            "could not read password",
+            "http basic: access denied",
+            "requested url returned error: 401",
+            "requested url returned error: 403",
+            "repository not found",
+        ]
+        .iter()
+        .any(|text| diagnostic.contains(text));
+        let mut failure = RemoteFailure::from_output(
+            output.status,
+            &output.stderr,
+            &self.redaction_secrets(),
+            helper_nonce,
+        );
+        // Raw stderr never leaves this boundary.
+        output.stderr.clear();
+        if denied {
+            failure.cause_class = RemoteFailureClass::AuthFailed;
+            return Err(Error::new(
+                "remote_auth_failed",
+                "Remote authentication or host verification failed",
+            )
+            .details(failure.to_details()));
+        }
+        Ok(RemoteOutput {
+            status: output.status,
+            stdout: output.stdout,
+            failure: Some(failure),
+        })
     }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn percent_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]
