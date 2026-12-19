@@ -20,7 +20,6 @@ mod lfs;
 mod pipes;
 mod spawn_helper;
 use admission::Admission;
-pub use admission::MAX_CHILD_WAITERS;
 use execution::RunOptions;
 use spawn_helper::SPAWN_HELPER_MARKER;
 pub(crate) use spawn_helper::decode_helper_failure;
@@ -68,6 +67,20 @@ pub struct GitLimits {
     pub max_address_space_bytes: u64,
     pub timeout: Duration,
     pub max_output_bytes: usize,
+    /// Callers queued for a Git child. The admission limits below use 0 for no limit.
+    pub max_child_waiters: usize,
+    /// Socket connections served at once.
+    pub max_connections: usize,
+    /// Socket requests admitted at once, of any kind.
+    pub max_admitted_requests: usize,
+    /// Admitted read requests.
+    pub max_read_requests: usize,
+    /// Admitted `repo.sync` and ref-retention requests.
+    pub max_sync_requests: usize,
+    /// Admitted other mutations.
+    pub max_mutation_requests: usize,
+    /// Heavy Git work (fetches, pushes received, gc, hydration) running at once.
+    pub max_heavy_operations: usize,
 }
 impl Default for GitLimits {
     fn default() -> Self {
@@ -76,6 +89,13 @@ impl Default for GitLimits {
             max_address_space_bytes: 1024 * 1024 * 1024,
             timeout: Duration::from_secs(300),
             max_output_bytes: 16 * 1024 * 1024,
+            max_child_waiters: 64,
+            max_connections: 64,
+            max_admitted_requests: 64,
+            max_read_requests: 32,
+            max_sync_requests: 32,
+            max_mutation_requests: 4,
+            max_heavy_operations: 4,
         }
     }
 }

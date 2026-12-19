@@ -1,4 +1,8 @@
-use crate::{Error, Result, git::GitRunner, state::StateRoot};
+use crate::{
+    Error, Result,
+    git::{GitRunner, ref_locks},
+    state::StateRoot,
+};
 use aq_git_protocol::{DIFF_PATCH_PATHS, LFS_INVENTORY, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -236,9 +240,9 @@ impl RepositoryManager {
         Self {
             gates: Arc::new(Mutex::new(BTreeMap::new())),
             sync_flights: Arc::new(Mutex::new(BTreeMap::new())),
+            heavy_budget: crate::limits::HeavyBudget::new(runner.limits.max_heavy_operations),
             root,
             runner,
-            heavy_budget: crate::limits::HeavyBudget::new(4),
             readers: Arc::new(crate::git::objects::ObjectReaders::default()),
             bindings: Arc::new(Mutex::new(BTreeMap::new())),
             pending_bindings: Arc::new(Mutex::new(BTreeMap::new())),
@@ -345,12 +349,35 @@ impl RepositoryManager {
         Ok(b)
     }
     pub fn git(&self, id: &str, args: Vec<String>) -> Result<Vec<u8>> {
-        let out = self.runner.run(&self.pool_path(id), &args)?;
+        let out = self.run_pool(id, &args, &[])?;
         if !out.status.success() {
-            return Err(Error::new("git_failed", "Git command failed")
-                .details(json!({"exit_code":out.status.code()})));
+            return Err(Error::new("git_failed", "Git command failed").details(
+                json!({"exit_code":out.status.code(),"stderr":stderr_text(&out.stderr)}),
+            ));
         }
         Ok(out.stdout)
+    }
+    /// Runs Git in a pool. A run that failed on an existing lock file clears the
+    /// pool's stale ref locks and runs once more.
+    pub(crate) fn run_pool(
+        &self,
+        id: &str,
+        args: &[String],
+        input: &[u8],
+    ) -> Result<crate::git::GitOutput> {
+        let pool = self.pool_path(id);
+        let run = || {
+            self.runner
+                .run_with(&pool, args, input, &[], self.runner.limits.timeout)
+        };
+        let out = run()?;
+        if out.status.success()
+            || !ref_locks::names_existing_lock(&out.stderr)
+            || ref_locks::clear_stale(&pool, "git_failed")?.is_empty()
+        {
+            return Ok(out);
+        }
+        run()
     }
     pub fn handle(&self, r: &Request) -> Result<Value> {
         validate_parameters(r)?;
@@ -417,6 +444,13 @@ impl Drop for RepositoryManager {
             self.readers.clear();
         }
     }
+}
+
+/// Git's error text for a response, bounded; the lock path comes first.
+pub(crate) fn stderr_text(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(&stderr[..stderr.len().min(4096)])
+        .trim()
+        .to_owned()
 }
 
 fn validate_parameters(r: &Request) -> Result<()> {

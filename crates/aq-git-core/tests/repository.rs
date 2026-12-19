@@ -386,3 +386,99 @@ mod submodules;
 
 #[path = "repository/lfs_hydration.rs"]
 mod lfs_hydration;
+#[test]
+fn sync_clears_stale_ref_locks_left_by_a_killed_writer() {
+    let t = tempfile::tempdir().unwrap();
+    let remote = t.path().join("remote");
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-b", "main"]);
+    git(&remote, &["commit", "--allow-empty", "-m", "one"]);
+    let root = Arc::new(StateRoot::open(t.path().join("state")).unwrap());
+    let m = RepositoryManager::new(root, GitRunner::new(crate::test_git::executable().into()));
+    let id = uuid::Uuid::new_v4().to_string();
+    m.handle(&request(&id,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main"]}))).unwrap();
+    let pool = m.pool_path(&id);
+    // What a SIGKILLed `update-ref` deletion leaves behind.
+    for name in ["packed-refs.lock", "packed-refs.new"] {
+        std::fs::write(pool.join(name), "").unwrap();
+    }
+    m.handle(&request(&id, "repo.sync", json!({}))).unwrap();
+    assert!(!pool.join("packed-refs.lock").exists());
+    assert!(!pool.join("packed-refs.new").exists());
+    assert!(git(&pool, &["for-each-ref", "refs/aq-git/staging"]).is_empty());
+}
+#[test]
+fn a_running_ref_writer_keeps_its_lock_and_the_error_names_it() {
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+    let t = tempfile::tempdir().unwrap();
+    let m = RepositoryManager::new(
+        Arc::new(StateRoot::open(t.path().join("state")).unwrap()),
+        GitRunner::new(crate::test_git::executable().into()),
+    );
+    let id = uuid::Uuid::new_v4().to_string();
+    m.handle(&request(
+        &id,
+        "repo.register",
+        json!({"identity":"fixture","mode":"worker"}),
+    ))
+    .unwrap();
+    let pool = m.pool_path(&id);
+    let empty = git(&pool, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+    let commit = git(&pool, &["commit-tree", &empty, "-m", "one"]);
+    git(&pool, &["update-ref", "refs/aq-git/retained/a", &commit]);
+    git(&pool, &["pack-refs", "--all"]);
+    // A stand-in ref writer that runs in the pool until the test releases it.
+    let (ready, gate) = (t.path().join("ready"), t.path().join("gate"));
+    for fifo in [&ready, &gate] {
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+    let script = t.path().join("writer");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf ready > '{}'\nread token < '{}'\n",
+            ready.display(),
+            gate.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let writer = {
+        let pool = pool.clone();
+        std::thread::spawn(move || GitRunner::new(script).run(&pool, &["update-ref".into()]))
+    };
+    // Opening the FIFO waits until the stand-in runs, registered as a writer.
+    std::fs::File::open(&ready)
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap();
+    std::fs::write(pool.join("packed-refs.lock"), "").unwrap();
+    let delete = || {
+        m.git(
+            &id,
+            vec![
+                "update-ref".into(),
+                "-d".into(),
+                "refs/aq-git/retained/a".into(),
+                commit.clone(),
+            ],
+        )
+    };
+    let error = delete().unwrap_err();
+    assert_eq!(error.code, "git_failed");
+    assert!(
+        error.details["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("packed-refs.lock"),
+        "{error:?}"
+    );
+    assert!(pool.join("packed-refs.lock").exists());
+    std::fs::write(&gate, "go\n").unwrap();
+    assert!(writer.join().unwrap().unwrap().status.success());
+    // With no writer left the lock is stale: removed, and the deletion runs again.
+    delete().unwrap();
+    assert!(!pool.join("packed-refs.lock").exists());
+    assert!(git(&pool, &["for-each-ref", "refs/aq-git/retained"]).is_empty());
+}

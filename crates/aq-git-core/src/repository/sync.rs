@@ -374,18 +374,17 @@ impl Sync<'_> {
             transaction.push_str(&main.instruction());
         }
         transaction.push_str("prepare\ncommit\n");
-        let out = self.manager.runner.run_with(
-            &self.manager.pool_path(&b.repository_id),
+        let out = self.manager.run_pool(
+            &b.repository_id,
             &["update-ref".into(), "--stdin".into()],
             transaction.as_bytes(),
-            &[],
-            self.manager.runner.limits.timeout,
         )?;
         if !out.status.success() {
             return Err(Error::new(
                 "recovery_blocked",
                 "Cannot install observation ref transaction",
-            ));
+            )
+            .details(json!({"stderr":stderr_text(&out.stderr)})));
         }
         if let Some(main) = main {
             main.finish(&self.manager.root)?;

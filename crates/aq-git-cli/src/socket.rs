@@ -155,12 +155,12 @@ pub(super) struct Admission {
 type Writer = tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>;
 type Permit = tokio::sync::OwnedSemaphorePermit;
 impl Admission {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(limits: &aq_git_core::git::GitLimits) -> Self {
         Self {
-            reads: Arc::new(tokio::sync::Semaphore::new(32)),
-            heavy: Arc::new(tokio::sync::Semaphore::new(4)),
-            syncs: Arc::new(tokio::sync::Semaphore::new(32)),
-            admitted: Arc::new(tokio::sync::Semaphore::new(64)),
+            reads: semaphore(limits.max_read_requests),
+            heavy: semaphore(limits.max_mutation_requests),
+            syncs: semaphore(limits.max_sync_requests),
+            admitted: semaphore(limits.max_admitted_requests),
         }
     }
     async fn permits(&self, request: &Request, writer: &Writer) -> Option<(Permit, Permit)> {
@@ -183,6 +183,16 @@ impl Admission {
         let permit = acquire_permit(pool, request, writer, "Admission limit reached").await?;
         Some((admission, permit))
     }
+}
+
+/// A configured admission limit; 0 means no limit.
+pub(super) fn semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
+    let permits = if limit == 0 {
+        tokio::sync::Semaphore::MAX_PERMITS
+    } else {
+        limit
+    };
+    Arc::new(tokio::sync::Semaphore::new(permits))
 }
 
 async fn acquire_permit(
@@ -517,7 +527,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let capacity = Admission::new();
+        let capacity = Admission::new(service.repositories.runner.limits());
         for _ in 0..20 {
             let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
             let serving = tokio::spawn(serve_connection(server, service.clone(), capacity.clone()));

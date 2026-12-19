@@ -39,6 +39,7 @@ fn bounded_runner_timeout_output_and_spawn() {
         max_address_space_bytes: 1024 * 1024 * 1024,
         timeout: Duration::from_millis(100),
         max_output_bytes: 1024,
+        ..GitLimits::default()
     };
     let runner = GitRunner::with_limits(script.clone(), limits.clone());
     assert_eq!(
@@ -433,4 +434,78 @@ fn repeated_runs_reap_children_and_join_fallback_threads_on_all_outcomes() {
         }
         assert_idle(&runner);
     }
+}
+#[test]
+fn ref_writers_are_stopped_with_sigterm_and_reads_with_sigkill() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lock, term) = (dir.path().join("ref.lock"), dir.path().join("got-term"));
+    let script = dir.path().join("fake-git");
+    // Takes a lock, then overruns the output limit; on SIGTERM it removes the lock as Git does.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'rm -f {lock:?}; touch {term:?}; exit 143' TERM\ntouch {lock:?}\nhead -c 1000000 /dev/zero\nwhile :; do sleep 1; done\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runner = GitRunner::with_limits(
+        script,
+        GitLimits {
+            max_output_bytes: 1024,
+            ..GitLimits::default()
+        },
+    );
+    let error = runner
+        .run(dir.path(), &["update-ref".into(), "--stdin".into()])
+        .unwrap_err();
+    assert_eq!(error.code, "output_limit");
+    assert!(term.exists() && !lock.exists());
+    std::fs::remove_file(&term).unwrap();
+    let error = runner
+        .run(dir.path(), &["cat-file".into(), "--batch".into()])
+        .unwrap_err();
+    assert_eq!(error.code, "output_limit");
+    assert!(!term.exists() && lock.exists());
+    assert_eq!(runner.metrics().active, 0);
+}
+#[test]
+fn a_local_ref_update_runs_past_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started, release) = (dir.path().join("started"), dir.path().join("release"));
+    let script = dir.path().join("fake-git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntouch {started:?}\nwhile [ ! -e {release:?} ]; do sleep 0.01; done\nprintf updated\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let timeout = Duration::from_millis(50);
+    let runner = GitRunner::new(script);
+    let update = {
+        let (runner, cwd) = (runner.clone(), dir.path().to_owned());
+        std::thread::spawn(move || {
+            runner.run_with(
+                &cwd,
+                &["update-ref".into(), "--stdin".into()],
+                &[],
+                &[],
+                timeout,
+            )
+        })
+    };
+    while !started.exists() {
+        std::thread::yield_now();
+    }
+    // The deadline was set before the spawn, so it has passed once this holds.
+    let seen = std::time::Instant::now();
+    while seen.elapsed() <= timeout {
+        std::thread::yield_now();
+    }
+    std::fs::write(&release, "").unwrap();
+    let output = update.join().unwrap().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"updated");
 }
