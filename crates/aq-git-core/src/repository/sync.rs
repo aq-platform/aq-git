@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 type RefMap = BTreeMap<String, String>;
 
 struct SyncFlight {
@@ -170,6 +171,82 @@ impl RepositoryManager {
             id: sid,
         };
         sync.run()
+    }
+    /// Deletes observation refs whose commit another observation ref keeps reachable,
+    /// and returns how many. Every observed object stays available: an observation
+    /// is authorized by its record and used through its objects, never through its
+    /// ref. The refs go in batches, each under its own exclusive lifecycle lease, so
+    /// other work on the repository waits for one batch and not for a whole backlog.
+    pub fn prune_observation_refs(&self, id: &str) -> Result<usize> {
+        const BATCH: usize = 1000;
+        if !self.pool_path(id).is_dir() {
+            return Ok(0);
+        }
+        // One line of the listing takes less than 160 bytes. A pool with more refs
+        // than fit in Git's output limit is finished by later passes.
+        let count = self.runner.limits.max_output_bytes / 160;
+        let listing = self.git(
+            id,
+            vec![
+                "for-each-ref".into(),
+                format!("--count={count}"),
+                "--format=%(refname) %(objectname) %(objecttype)".into(),
+                "refs/aq-git/observations/".into(),
+            ],
+        )?;
+        let listing = String::from_utf8_lossy(&listing);
+        let refs: Vec<[&str; 3]> = listing
+            .lines()
+            .filter_map(|line| line.split(' ').collect::<Vec<_>>().try_into().ok())
+            .collect();
+        if refs.len() < 2 {
+            return Ok(0);
+        }
+        let commits: BTreeSet<&str> = refs
+            .iter()
+            .filter(|[_, _, kind]| *kind == "commit")
+            .map(|[_, oid, _]| *oid)
+            .collect();
+        let tips = if commits.is_empty() {
+            Vec::new()
+        } else {
+            self.unreached_commits(id, &commits)?
+        };
+        let tips = String::from_utf8_lossy(&tips);
+        let tips: BTreeSet<&str> = tips.lines().collect();
+        let mut kept = BTreeSet::new();
+        let deletions: Vec<String> = refs
+            .iter()
+            .filter(|[_, oid, kind]| {
+                (*kind == "commit" && !tips.contains(oid)) || !kept.insert(*oid)
+            })
+            .map(|[name, oid, _]| format!("delete {name} {oid}\n"))
+            .collect();
+        let lifecycle = self.repository_lifecycle(id);
+        for batch in deletions.chunks(BATCH) {
+            let _drain = crate::git::write_with_deadline(&lifecycle)?;
+            let deleted = self.run_pool(
+                id,
+                &["update-ref".into(), "--stdin".into()],
+                batch.concat().as_bytes(),
+            )?;
+            if !deleted.status.success() {
+                return Err(Error::new("git_failed", "Cannot delete observation refs")
+                    .details(json!({"stderr":stderr_text(&deleted.stderr)})));
+            }
+        }
+        Ok(deletions.len())
+    }
+    fn unreached_commits(&self, id: &str, commits: &BTreeSet<&str>) -> Result<Vec<u8>> {
+        // `X^!` is X without its parents' history, so the walk over all of them
+        // prints exactly the commits that no other one reaches.
+        let input: String = commits.iter().map(|oid| format!("{oid}^!\n")).collect();
+        let walk = self.run_pool(id, &["rev-list".into(), "--stdin".into()], input.as_bytes())?;
+        if !walk.status.success() {
+            return Err(Error::new("git_failed", "Cannot walk observed commits")
+                .details(json!({"stderr":stderr_text(&walk.stderr)})));
+        }
+        Ok(walk.stdout)
     }
     pub(super) fn observation(&self, r: &Request, b: &Binding) -> Result<Value> {
         let refs = self.scope(r, b)?;

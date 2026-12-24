@@ -1,4 +1,5 @@
 use super::*;
+use aq_git_core::limits::AdmissionLimits;
 fn fifo(path: &std::path::Path) {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -167,7 +168,7 @@ fn child_wait_queue_has_a_fixed_sixty_four_request_bound() {
     let runner = gated_runner(temp.path(), 1);
     let (held, gate) = start_held(&runner, temp.path());
     let mut jobs = Vec::new();
-    for _ in 0..GitLimits::default().max_child_waiters {
+    for _ in 0..AdmissionLimits::default().max_child_waiters {
         let run = runner.clone();
         let cwd = temp.path().to_path_buf();
         jobs.push(std::thread::spawn(move || {

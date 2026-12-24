@@ -1,6 +1,6 @@
 use super::*;
 #[derive(Default)]
-pub(super) struct Admission {
+pub(super) struct WaitQueue {
     next_ticket: u64,
     queue: std::collections::VecDeque<u64>,
 }
@@ -51,7 +51,7 @@ impl Counters {
     }
     fn wait_for_ticket(
         &self,
-        mut admission: std::sync::MutexGuard<'_, Admission>,
+        mut admission: std::sync::MutexGuard<'_, WaitQueue>,
         WaitTicket {
             number: ticket,
             queued_at,
@@ -127,7 +127,7 @@ impl Counters {
         self.available.notify_all();
     }
 }
-impl Admission {
+impl WaitQueue {
     fn enqueue(&mut self) -> u64 {
         let mut ticket = self.next_ticket;
         while self.queue.contains(&ticket) {

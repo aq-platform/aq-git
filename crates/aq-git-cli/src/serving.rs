@@ -1,4 +1,4 @@
-use super::socket::{Admission, serve_connection};
+use super::socket::serve_connection;
 use super::*;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,9 +124,7 @@ async fn serve(
         let stop = stop_index.clone();
         tokio::task::spawn_blocking(move || warm_index(service, stop))
     };
-    let limits = service.repositories.runner.limits();
-    let connections = super::socket::semaphore(limits.max_connections);
-    let admission = Admission::new(limits);
+    let connections = service.repositories.runner.admission.connections.clone();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -135,16 +133,15 @@ async fn serve(
             Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
             accepted=listener.accept()=>{
                 let(stream,_)=accepted?;
-                let Ok(connection)=connections.clone().try_acquire_owned() else {
+                let Ok(connection)=connections.acquire() else {
                     let response=Response::failure("","overloaded","Connection limit reached",json!({}));
                     if let Ok(mut bytes)=serde_json::to_vec(&response){bytes.push(b'\n');let _=stream.try_write(&bytes);}
                     continue;
                 };
                 let service=service.clone();
-                let admission=admission.clone();
                 tasks.spawn(async move {
                     let _connection=connection;
-                    serve_connection(stream,service,admission).await;
+                    serve_connection(stream,service).await;
                 });
             }
         }
@@ -359,8 +356,7 @@ mod tests {
             .to_path_buf();
         let serving = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let admission = Admission::new(service.repositories.runner.limits());
-            serve_connection(stream, service, admission).await;
+            serve_connection(stream, service).await;
         });
         let request = decode_request(
             br#"{"protocol_version":1,"request_id":"restarted","operation":"capabilities","params":{}}"#,

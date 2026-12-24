@@ -12,10 +12,16 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+#[derive(Default)]
+struct Writers {
+    running: usize,
+    /// One of them was killed, so its locks go when the last one ends.
+    killed: bool,
+}
 /// Ref-writing Git children running in this process, by repository directory.
-static LIVE_WRITERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+static LIVE_WRITERS: Mutex<BTreeMap<PathBuf, Writers>> = Mutex::new(BTreeMap::new());
 
-fn live_writers() -> MutexGuard<'static, BTreeMap<PathBuf, usize>> {
+fn live_writers() -> MutexGuard<'static, BTreeMap<PathBuf, Writers>> {
     LIVE_WRITERS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -24,22 +30,45 @@ fn live_writers() -> MutexGuard<'static, BTreeMap<PathBuf, usize>> {
 /// Git subcommands that write refs.
 pub(crate) const REF_WRITERS: &[&str] = &["update-ref", "fetch", "gc", "pack-refs"];
 
-/// Marks a ref-writing Git child as running in `git_dir` until dropped.
-pub(crate) struct LiveWriter(PathBuf);
+/// Marks a ref-writing Git child as running in a repository until dropped.
+pub(crate) struct LiveWriter {
+    git_dir: PathBuf,
+    /// Set when the child got SIGKILL and could not remove its own locks.
+    pub(crate) killed: bool,
+}
 impl LiveWriter {
-    pub(crate) fn enter(git_dir: &Path) -> Self {
-        *live_writers().entry(git_dir.to_owned()).or_default() += 1;
-        Self(git_dir.to_owned())
+    /// `dir` is a bare repository, or a workspace with its `.git` directory.
+    pub(crate) fn enter(dir: &Path) -> Self {
+        let git_dir = Some(dir.join(".git"))
+            .filter(|git_dir| git_dir.is_dir())
+            .unwrap_or_else(|| dir.to_owned());
+        live_writers().entry(git_dir.clone()).or_default().running += 1;
+        Self {
+            git_dir,
+            killed: false,
+        }
     }
 }
 impl Drop for LiveWriter {
     fn drop(&mut self) {
-        let mut writers = live_writers();
-        if let Some(count) = writers.get_mut(&self.0) {
-            *count -= 1;
-            if *count == 0 {
-                writers.remove(&self.0);
-            }
+        let mut all = live_writers();
+        let Some(writers) = all.get_mut(&self.git_dir) else {
+            return;
+        };
+        writers.running -= 1;
+        writers.killed |= self.killed;
+        if writers.running > 0 {
+            return;
+        }
+        let killed = writers.killed;
+        all.remove(&self.git_dir);
+        drop(all);
+        // A failed sweep leaves the lock to the next command that meets it.
+        if killed && let Err(error) = clear_stale(&self.git_dir, "writer_killed") {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"stale_ref_lock_kept","path":self.git_dir,"error_code":error.code})
+            );
         }
     }
 }
@@ -140,5 +169,24 @@ mod tests {
             ["packed-refs.lock", "packed-refs.new", "refs/heads/a.lock"].map(|n| git_dir.join(n))
         );
         assert!(git_dir.join("refs/heads/b").exists());
+    }
+
+    #[test]
+    fn a_killed_writers_locks_go_when_the_last_writer_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        // A workspace: its own files named like ref locks are not touched.
+        let lock = dir.path().join(".git/refs/heads/a.lock");
+        let tracked = dir.path().join("refs/tracked.lock");
+        for file in [&lock, &tracked] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        let mut killed = LiveWriter::enter(dir.path());
+        let other = LiveWriter::enter(dir.path());
+        killed.killed = true;
+        drop(killed);
+        assert!(lock.exists());
+        drop(other);
+        assert!(!lock.exists() && tracked.exists());
     }
 }

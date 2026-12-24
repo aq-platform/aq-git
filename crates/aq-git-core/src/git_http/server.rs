@@ -5,7 +5,11 @@ use super::{
     hook::{APPROVED_SOURCE_ENV, GIT_ENV, GRANT_ENV, HOOK_MARKER},
     http::{self, ChunkedWriter, Head, HttpError},
 };
-use crate::{Error, Result, git::DeadlineScope, service::RepositoryService};
+use crate::{
+    Error, Result,
+    git::{DeadlineScope, ref_locks::LiveWriter},
+    service::RepositoryService,
+};
 use std::{
     io::{Read, Write},
     os::unix::{
@@ -143,7 +147,8 @@ impl GitHttpServer {
     }
 }
 
-/// Every `gc_interval_secs`, runs `git gc --auto` in each present repository.
+/// Every `gc_interval_secs`, prunes the observation refs of each present repository
+/// and runs `git gc --auto` in it.
 fn start_gc(
     service: Arc<RepositoryService>,
     limits: GitHttpLimits,
@@ -182,6 +187,18 @@ fn gc_repository(service: &RepositoryService, limits: &GitHttpLimits, repo: &str
     let timeout = Duration::from_secs(limits.git_timeout_secs);
     let _deadline = DeadlineScope::new(timeout);
     let svc = service;
+    match svc.repositories.prune_observation_refs(repo) {
+        Ok(0) => {}
+        Ok(removed) => eprintln!(
+            "{}",
+            serde_json::json!({"event":"observation_refs_pruned","repository_id":repo,"removed":removed})
+        ),
+        // The next pass tries again; packing does not depend on it.
+        Err(error) => eprintln!(
+            "{}",
+            serde_json::json!({"event":"observation_ref_prune_failed","repository_id":repo,"error":error})
+        ),
+    }
     // Like `maintenance`: drain the repository so no reader holds a replaced pack.
     let lifecycle = svc.repositories.repository_lifecycle(repo);
     let _drain = crate::git::write_with_deadline(&lifecycle)?;
@@ -383,42 +400,24 @@ impl Shared {
         Ok(prepared.command)
     }
 
-    fn watchdog(
-        &self,
-        pid: u32,
-        timed_out: Arc<AtomicBool>,
-        stop: libc::c_int,
-    ) -> (mpsc::Sender<()>, JoinHandle<()>) {
-        let (done, wait) = mpsc::channel::<()>();
-        let timeout = Duration::from_secs(self.limits.git_timeout_secs);
-        let handle = std::thread::spawn(move || {
-            if wait.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
-                timed_out.store(true, Ordering::SeqCst);
-                unsafe {
-                    libc::killpg(pid as i32, stop);
-                }
-            }
-        });
-        (done, handle)
-    }
-
     /// Runs a Git child to completion, feeding it `input` and buffering at most `max_out` bytes.
-    /// `stop` is the signal sent to its process group on a failure; the child is always waited for.
+    /// `writer` marks a child that writes refs; see [`watchdog`]. The child is always waited for.
     fn run_buffered(
         &self,
         mut command: std::process::Command,
         input: &mut (dyn Read + Send),
-        (max_out, stop): (usize, libc::c_int),
+        (max_out, writer): (usize, Option<LiveWriter>),
     ) -> Result<Run> {
         let mut child = command
             .spawn()
             .map_err(|e| Error::new("git_spawn", format!("could not start Git: {e}")))?;
         let pid = child.id();
         let timed_out = Arc::new(AtomicBool::new(false));
-        let (done, watchdog) = self.watchdog(pid, timed_out.clone(), stop);
+        let (done, watchdog) = watchdog(pid, self.watch_limits(), timed_out.clone(), writer);
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
+        let stop = done.clone();
         let (run_stdout, run_stderr, output_limit) = std::thread::scope(|scope| {
             scope.spawn(move || {
                 let copied = std::io::copy(input, &mut stdin);
@@ -426,9 +425,7 @@ impl Shared {
                 // exited makes this fail, which the outcome below accounts for.
                 drop(stdin);
                 if copied.is_err() {
-                    unsafe {
-                        libc::killpg(pid as i32, stop);
-                    }
+                    let _ = stop.send(());
                 }
             });
             let errors = scope.spawn(move || {
@@ -443,9 +440,7 @@ impl Shared {
                 .read_to_end(&mut buffer);
             let limit = buffer.len() > max_out;
             if limit {
-                unsafe {
-                    libc::killpg(pid as i32, stop);
-                }
+                let _ = done.send(());
             }
             let _ = std::io::copy(&mut stdout, &mut std::io::sink());
             (buffer, errors.join().unwrap_or_default(), limit)
@@ -460,6 +455,14 @@ impl Shared {
             timed_out: timed_out.load(Ordering::SeqCst),
             output_limit,
         })
+    }
+
+    /// How long a Git child may run, and how long a stopped ref writer may take to exit.
+    fn watch_limits(&self) -> (Duration, Duration) {
+        (
+            Duration::from_secs(self.limits.git_timeout_secs),
+            self.service.repositories.runner.limits().timeout,
+        )
     }
 
     fn max_output(&self) -> usize {
@@ -479,11 +482,7 @@ impl Shared {
         let _lease = crate::git::read_with_deadline(&lifecycle)?;
         let pool = self.prepare(grant)?;
         let command = self.command(grant, &pool, PackRpc::Advertise(service))?;
-        let run = self.run_buffered(
-            command,
-            &mut std::io::empty(),
-            (self.max_output(), libc::SIGKILL),
-        )?;
+        let run = self.run_buffered(command, &mut std::io::empty(), (self.max_output(), None))?;
         if !run.success || run.incomplete() {
             return Err(failure("advertising refs", &run));
         }
@@ -550,7 +549,7 @@ impl Shared {
             .map_err(|e| HttpError::new(500, format!("git_spawn: {e}")))?;
         let pid = child.id();
         let timed_out = Arc::new(AtomicBool::new(false));
-        let (done, watchdog) = self.watchdog(pid, timed_out.clone(), libc::SIGKILL);
+        let (done, watchdog) = watchdog(pid, self.watch_limits(), timed_out.clone(), None);
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -619,9 +618,8 @@ impl Shared {
             let approved = self.approved_push(grant, &scope)?;
             command.env(APPROVED_SOURCE_ENV, approved);
         }
-        // receive-pack writes refs: SIGTERM lets Git remove its lock files.
-        let _writer = crate::git::ref_locks::LiveWriter::enter(&pool);
-        let run = self.run_buffered(command, &mut body, (self.max_output(), libc::SIGTERM));
+        let writer = LiveWriter::enter(&pool);
+        let run = self.run_buffered(command, &mut body, (self.max_output(), Some(writer)));
         drop(body);
         let run = run?;
         if exceeded.load(Ordering::SeqCst) {
@@ -642,6 +640,51 @@ impl Shared {
         )?;
         Ok(())
     }
+}
+
+/// Whether the watched child ends (its sender is dropped) before `limit` passes.
+fn finished_within(wait: &mpsc::Receiver<()>, limit: Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        match wait.recv_timeout(limit.saturating_sub(started.elapsed())) {
+            Ok(()) => {}
+            Err(error) => return error == mpsc::RecvTimeoutError::Disconnected,
+        }
+    }
+}
+
+/// Stops the child's process group when `timeout` passes, or sooner on a message;
+/// dropping the sender ends the watch. A child that writes refs gets SIGTERM, so
+/// Git removes its lock files, and SIGKILL only if it still runs after `grace`.
+fn watchdog(
+    pid: u32,
+    (timeout, grace): (Duration, Duration),
+    timed_out: Arc<AtomicBool>,
+    writer: Option<LiveWriter>,
+) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    let (done, wait) = mpsc::channel::<()>();
+    let signal = move |signal| unsafe {
+        libc::killpg(pid as i32, signal);
+    };
+    let handle = std::thread::spawn(move || {
+        match wait.recv_timeout(timeout) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => timed_out.store(true, Ordering::SeqCst),
+            Ok(()) => {}
+        }
+        let Some(mut writer) = writer else {
+            signal(libc::SIGKILL);
+            return;
+        };
+        signal(libc::SIGTERM);
+        if !finished_within(&wait, grace) {
+            signal(libc::SIGKILL);
+            writer.killed = true;
+            // The writer stays registered until the child is reaped.
+            while wait.recv().is_ok() {}
+        }
+    });
+    (done, handle)
 }
 
 fn write_upload_head(out: &mut Out) -> std::io::Result<()> {
@@ -709,4 +752,41 @@ fn failure(action: &str, run: &Run) -> HttpError {
             String::from_utf8_lossy(&run.stderr).trim()
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    #[test]
+    fn a_push_that_ignores_sigterm_is_killed_and_its_locks_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("packed-refs.lock");
+        let writer = LiveWriter::enter(dir.path());
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap '' TERM; : > packed-refs.lock; echo ready; exec tail -f /dev/null",
+            ])
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // SIGTERM is ignored and the lock is held once this line arrives.
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut [0; 6]).unwrap();
+        let (stop, watch) = watchdog(
+            child.id(),
+            (Duration::from_secs(3600), Duration::ZERO),
+            Arc::default(),
+            Some(writer),
+        );
+        stop.send(()).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        drop(stop);
+        watch.join().unwrap();
+        assert!(!lock.exists());
+    }
 }

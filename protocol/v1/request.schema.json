@@ -256,6 +256,25 @@
       "if": {
         "properties": {
           "operation": {
+            "const": "service.limits"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "params": {
+            "$ref": "operations.schema.json#/$defs/service_limits"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
             "const": "repo.register"
           }
         },

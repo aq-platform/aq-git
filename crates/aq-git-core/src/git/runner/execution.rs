@@ -120,11 +120,13 @@ impl GitRunner {
             ));
         }
         c.acquire_child(
-            (self.limits.max_children, self.limits.max_child_waiters),
+            (
+                self.limits.max_children,
+                self.admission.limits().max_child_waiters,
+            ),
             deadline,
         )?;
         let _slot = Slot(c, Instant::now());
-        let _writer = writes_refs.then(|| ref_locks::LiveWriter::enter(cwd));
         if Instant::now() >= deadline {
             return Err(Error::new(
                 "deadline_exceeded",
@@ -188,11 +190,16 @@ impl GitRunner {
                 "request deadline expired before Git spawn",
             ));
         }
+        // Registered before the spawn and owned by the child, so it lasts until the child is reaped.
+        let writer = writes_refs.then(|| ref_locks::LiveWriter::enter(cwd));
         let child = command
             .spawn()
             .map_err(|_| Error::new("git_spawn", "could not spawn configured Git executable"))?;
         self.counters.spawns.fetch_add(1, Ordering::Relaxed);
-        Ok((OwnedChild::new(child, writes_refs), helper_nonce))
+        Ok((
+            OwnedChild::new(child, writer, self.limits.timeout),
+            helper_nonce,
+        ))
     }
     fn collect_output(
         &self,

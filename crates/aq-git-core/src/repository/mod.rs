@@ -176,7 +176,7 @@ type SyncFlights = Arc<Mutex<BTreeMap<String, SyncResult>>>;
 pub struct RepositoryManager {
     pub root: Arc<StateRoot>,
     pub runner: GitRunner,
-    pub heavy_budget: Arc<crate::limits::HeavyBudget>,
+    pub heavy_budget: Arc<crate::limits::Budget>,
     readers: Arc<crate::git::objects::ObjectReaders>,
     cache: Arc<Mutex<Cache>>,
     bindings: Arc<Mutex<BTreeMap<String, Binding>>>,
@@ -240,7 +240,7 @@ impl RepositoryManager {
         Self {
             gates: Arc::new(Mutex::new(BTreeMap::new())),
             sync_flights: Arc::new(Mutex::new(BTreeMap::new())),
-            heavy_budget: crate::limits::HeavyBudget::new(runner.limits.max_heavy_operations),
+            heavy_budget: runner.admission.heavy.clone(),
             root,
             runner,
             readers: Arc::new(crate::git::objects::ObjectReaders::default()),

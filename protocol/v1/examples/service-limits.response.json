@@ -1,0 +1,14 @@
+{
+  "protocol_version": 1,
+  "request_id": "service.limits-example",
+  "ok": true,
+  "result": {
+    "max_child_waiters": 64,
+    "max_connections": 64,
+    "max_admitted_requests": 64,
+    "max_read_requests": 32,
+    "max_sync_requests": 32,
+    "max_mutation_requests": 8,
+    "max_heavy_operations": 0
+  }
+}
