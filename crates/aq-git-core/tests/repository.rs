@@ -482,3 +482,53 @@ fn a_running_ref_writer_keeps_its_lock_and_the_error_names_it() {
     assert!(!pool.join("packed-refs.lock").exists());
     assert!(git(&pool, &["for-each-ref", "refs/aq-git/retained"]).is_empty());
 }
+#[test]
+fn pruning_keeps_every_observed_commit_reachable() {
+    let t = tempfile::tempdir().unwrap();
+    let remote = t.path().join("remote");
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-b", "main"]);
+    let root = Arc::new(StateRoot::open(t.path().join("state")).unwrap());
+    let m = RepositoryManager::new(root, GitRunner::new(crate::test_git::executable().into()));
+    let id = uuid::Uuid::new_v4().to_string();
+    m.handle(&request(&id,"repo.register",json!({"identity":"fixture","mode":"central","remote_url":remote,"allow_file_transport":true,"allowed_refs":["refs/heads/main"]}))).unwrap();
+    let pool = m.pool_path(&id);
+    let sync = || {
+        let seen = m.handle(&request(&id, "repo.sync", json!({}))).unwrap();
+        seen["refs"]["refs/heads/main"].as_str().unwrap().to_owned()
+    };
+    let observed = || {
+        let refs = git(
+            &pool,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/aq-git/observations",
+            ],
+        );
+        let mut refs: Vec<String> = refs.lines().map(str::to_owned).collect();
+        refs.sort();
+        refs
+    };
+    assert_eq!(m.prune_observation_refs(&id).unwrap(), 0);
+    let commit = |message: &str| {
+        git(&remote, &["commit", "--allow-empty", "-m", message]);
+        sync()
+    };
+    let one = commit("one");
+    assert_eq!(sync(), one);
+    let two = commit("two");
+    // The remote rewrites its history: nothing else keeps `two`.
+    git(&remote, &["reset", "--hard", &one]);
+    let three = commit("three");
+    assert_eq!(observed().len(), 4);
+    assert_eq!(m.prune_observation_refs(&id).unwrap(), 2);
+    let mut kept = vec![two, three];
+    kept.sort();
+    assert_eq!(observed(), kept);
+    git(&pool, &["cat-file", "-e", &one]);
+    assert_eq!(m.prune_observation_refs(&id).unwrap(), 0);
+    // A later observation still installs its own ref.
+    commit("four");
+    assert_eq!(m.prune_observation_refs(&id).unwrap(), 1);
+}

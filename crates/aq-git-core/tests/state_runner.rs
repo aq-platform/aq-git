@@ -39,7 +39,6 @@ fn bounded_runner_timeout_output_and_spawn() {
         max_address_space_bytes: 1024 * 1024 * 1024,
         timeout: Duration::from_millis(100),
         max_output_bytes: 1024,
-        ..GitLimits::default()
     };
     let runner = GitRunner::with_limits(script.clone(), limits.clone());
     assert_eq!(

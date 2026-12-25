@@ -1,5 +1,5 @@
 use super::environment;
-use crate::{Error, Result};
+use crate::{Error, Result, limits::Admission};
 use std::{
     io::{Read, Write},
     os::{
@@ -19,7 +19,6 @@ mod execution;
 mod lfs;
 mod pipes;
 mod spawn_helper;
-use admission::Admission;
 use execution::RunOptions;
 use spawn_helper::SPAWN_HELPER_MARKER;
 pub(crate) use spawn_helper::decode_helper_failure;
@@ -67,20 +66,6 @@ pub struct GitLimits {
     pub max_address_space_bytes: u64,
     pub timeout: Duration,
     pub max_output_bytes: usize,
-    /// Callers queued for a Git child. The admission limits below use 0 for no limit.
-    pub max_child_waiters: usize,
-    /// Socket connections served at once.
-    pub max_connections: usize,
-    /// Socket requests admitted at once, of any kind.
-    pub max_admitted_requests: usize,
-    /// Admitted read requests.
-    pub max_read_requests: usize,
-    /// Admitted `repo.sync` and ref-retention requests.
-    pub max_sync_requests: usize,
-    /// Admitted other mutations.
-    pub max_mutation_requests: usize,
-    /// Heavy Git work (fetches, pushes received, gc, hydration) running at once.
-    pub max_heavy_operations: usize,
 }
 impl Default for GitLimits {
     fn default() -> Self {
@@ -89,13 +74,6 @@ impl Default for GitLimits {
             max_address_space_bytes: 1024 * 1024 * 1024,
             timeout: Duration::from_secs(300),
             max_output_bytes: 16 * 1024 * 1024,
-            max_child_waiters: 64,
-            max_connections: 64,
-            max_admitted_requests: 64,
-            max_read_requests: 32,
-            max_sync_requests: 32,
-            max_mutation_requests: 4,
-            max_heavy_operations: 4,
         }
     }
 }
@@ -129,7 +107,7 @@ pub(crate) struct Counters {
     pub(crate) bytes: AtomicU64,
     pub(crate) timeouts: AtomicU64,
     pub(crate) output_limits: AtomicU64,
-    admission: std::sync::Mutex<Admission>,
+    admission: std::sync::Mutex<admission::WaitQueue>,
     available: std::sync::Condvar,
     waiting: AtomicUsize,
     peak_waiters: AtomicUsize,
@@ -183,6 +161,7 @@ pub struct GitRunner {
     pub(crate) git: PathBuf,
     pub(crate) limits: GitLimits,
     pub(crate) counters: Arc<Counters>,
+    pub admission: Arc<Admission>,
     initial_identity: Option<ExecutableIdentity>,
     git_config_arguments: bool,
     lfs_parser: Option<Arc<GitRunner>>,
@@ -201,6 +180,7 @@ impl GitRunner {
         let mut runner = Self::for_program(git, limits.clone(), true);
         let mut parser = Self::for_program(lfs_path, limits, false);
         parser.counters = runner.counters.clone();
+        parser.admission = runner.admission.clone();
         runner.lfs_parser = Some(Arc::new(parser));
         runner
     }
@@ -215,6 +195,7 @@ impl GitRunner {
             use_pidfd: true,
             spawn_helper: None,
             counters: Arc::new(Counters::default()),
+            admission: Arc::default(),
         }
     }
     /// Select the trusted official client independently of repository configuration.
@@ -228,6 +209,7 @@ impl GitRunner {
         }
         let mut parser = Self::for_program(path, self.limits.clone(), false);
         parser.counters = self.counters.clone();
+        parser.admission = self.admission.clone();
         parser.spawn_helper = self.spawn_helper.clone();
         self.lfs_parser = Some(Arc::new(parser));
         Ok(self)

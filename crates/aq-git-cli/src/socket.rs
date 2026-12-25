@@ -1,5 +1,6 @@
 use super::response::encode_response;
 use super::*;
+use aq_git_core::limits::{Admission, Budget, Permit};
 async fn frame<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     max: usize,
@@ -145,63 +146,39 @@ async fn wait_for_frame<R: tokio::io::AsyncBufRead + Unpin>(
         }
     }
 }
-#[derive(Clone)]
-pub(super) struct Admission {
-    reads: Arc<tokio::sync::Semaphore>,
-    heavy: Arc<tokio::sync::Semaphore>,
-    syncs: Arc<tokio::sync::Semaphore>,
-    admitted: Arc<tokio::sync::Semaphore>,
-}
 type Writer = tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>;
-type Permit = tokio::sync::OwnedSemaphorePermit;
-impl Admission {
-    pub(super) fn new(limits: &aq_git_core::git::GitLimits) -> Self {
-        Self {
-            reads: semaphore(limits.max_read_requests),
-            heavy: semaphore(limits.max_mutation_requests),
-            syncs: semaphore(limits.max_sync_requests),
-            admitted: semaphore(limits.max_admitted_requests),
-        }
-    }
-    async fn permits(&self, request: &Request, writer: &Writer) -> Option<(Permit, Permit)> {
-        let admission = acquire_permit(
-            self.admitted.clone(),
-            request,
-            writer,
-            "Request/output admission limit reached",
-        )
-        .await?;
-        let pool = if request.operation == "repo.sync"
-            || request.operation == aq_git_protocol::REPO_RETAIN_REF
-        {
-            self.syncs.clone()
-        } else if request.is_mutation() {
-            self.heavy.clone()
-        } else {
-            self.reads.clone()
-        };
-        let permit = acquire_permit(pool, request, writer, "Admission limit reached").await?;
-        Some((admission, permit))
-    }
-}
-
-/// A configured admission limit; 0 means no limit.
-pub(super) fn semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
-    let permits = if limit == 0 {
-        tokio::sync::Semaphore::MAX_PERMITS
+async fn permits(
+    admission: &Admission,
+    request: &Request,
+    writer: &Writer,
+) -> Option<(Permit, Permit)> {
+    let admitted = acquire_permit(
+        &admission.requests,
+        request,
+        writer,
+        "Request/output admission limit reached",
+    )
+    .await?;
+    let pool = if request.operation == "repo.sync"
+        || request.operation == aq_git_protocol::REPO_RETAIN_REF
+    {
+        &admission.syncs
+    } else if request.is_mutation() {
+        &admission.mutations
     } else {
-        limit
+        &admission.reads
     };
-    Arc::new(tokio::sync::Semaphore::new(permits))
+    let permit = acquire_permit(pool, request, writer, "Admission limit reached").await?;
+    Some((admitted, permit))
 }
 
 async fn acquire_permit(
-    pool: Arc<tokio::sync::Semaphore>,
+    pool: &Arc<Budget>,
     request: &Request,
     writer: &Writer,
     message: &str,
 ) -> Option<Permit> {
-    match pool.try_acquire_owned() {
+    match pool.acquire() {
         Ok(p) => Some(p),
         Err(_) => {
             let _ = send(
@@ -216,8 +193,8 @@ async fn acquire_permit(
 pub(super) async fn serve_connection(
     stream: tokio::net::UnixStream,
     service: Arc<RepositoryService>,
-    capacity: Admission,
 ) {
+    let capacity = service.repositories.runner.admission.clone();
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
     let writer = Arc::new(tokio::sync::Mutex::new(w));
@@ -235,7 +212,7 @@ pub(super) async fn serve_connection(
                 continue;
             }
         };
-        let Some((admission, permit)) = capacity.permits(&request, &writer).await else {
+        let Some((admission, permit)) = permits(&capacity, &request, &writer).await else {
             continue;
         };
         let writer = writer.clone();
@@ -527,10 +504,10 @@ mod tests {
             )
             .unwrap(),
         );
-        let capacity = Admission::new(service.repositories.runner.limits());
+        let capacity = service.repositories.runner.admission.clone();
         for _ in 0..20 {
             let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
-            let serving = tokio::spawn(serve_connection(server, service.clone(), capacity.clone()));
+            let serving = tokio::spawn(serve_connection(server, service.clone()));
             peer.write_all(b"{\"protocol_version\":1,\"request_id\":\"cancel\",\"operation\":\"service.health\",\"params\":{}}\n").await.unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while !ready.exists() {
@@ -542,14 +519,14 @@ mod tests {
             // Dropping the JoinSet aborted the response task, but the admitted
             // synchronous operation must still own both capacity reservations.
             tokio::task::yield_now().await;
-            assert_eq!(capacity.reads.available_permits(), 31);
-            assert_eq!(capacity.admitted.available_permits(), 63);
+            assert_eq!(capacity.reads.active(), 1);
+            assert_eq!(capacity.requests.active(), 1);
             std::fs::write(&gate, b"go\n").unwrap();
-            while capacity.admitted.available_permits() != 64 {
+            while capacity.requests.active() != 0 {
                 assert!(std::time::Instant::now() < deadline);
                 tokio::task::yield_now().await;
             }
-            assert_eq!(capacity.reads.available_permits(), 32);
+            assert_eq!(capacity.reads.active(), 0);
             assert_eq!(service.repositories.runner.metrics().active, 0);
             std::fs::remove_file(&ready).unwrap();
         }

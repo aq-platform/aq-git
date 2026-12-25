@@ -29,6 +29,7 @@ Responses contain `protocol_version`, `request_id`, `ok`, and exactly one of `re
 | Operation | Parameters |
 | --- | --- |
 | `capabilities`, `service.metrics`, `service.health`, `doctor` | `{}`; no implicit remote access |
+| `service.limits` | `{max_child_waiters?,max_connections?,max_admitted_requests?,max_read_requests?,max_sync_requests?,max_mutation_requests?,max_heavy_operations?}`; nonnegative integers, 0 means no limit. Replaces all admission limits; an omitted field gets its default. Returns the complete set now in force, which `capabilities.limits.admission` also reports. Not journaled and not stored: repeat it after the service restarts. Takes no repository or operation ID |
 | `repo.register` | `{binding:{identity,mode,binding_generation?,object_format?,allowed_refs?,allowed_targets?,allowed_target_prefixes?,remote_url?,credential_profile?,allow_file_transport?,feature_profile?}}`; the flat binding form is also accepted |
 | `repo.show` | `{}` |
 | `repo.binding-update` | `{binding:<complete replacement including repository_id>,reason}`; drained transition with live-resource blockers |

@@ -10,6 +10,7 @@
       "service.metrics",
       "doctor",
       "repo.show",
+      "service.limits",
       "repo.register",
       "repo.binding-update",
       "repo.sync",

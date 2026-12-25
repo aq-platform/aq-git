@@ -300,6 +300,12 @@ impl RepositoryService {
                 ))
             }
             "service.health" => Ok(self.health()),
+            "service.limits" => {
+                let limits: crate::limits::AdmissionLimits =
+                    serde_json::from_value(r.params.clone())?;
+                self.repositories.runner.admission.set_limits(limits);
+                Ok(serde_json::to_value(limits)?)
+            }
             "service.metrics" => Ok(
                 json!({"queries":self.repositories.query_metrics(),"git":self.repositories.runner.metrics(),
                     "heavy":{"active":self.repositories.heavy_budget.active(),"limit":self.repositories.heavy_budget.limit()},
@@ -390,6 +396,7 @@ impl RepositoryService {
             "operation.show",
             "service.metrics",
             "service.health",
+            "service.limits",
         ];
         operations.extend(crate::repository::OPERATIONS);
         operations.extend(crate::retain_ref::OPERATIONS);
@@ -400,14 +407,14 @@ impl RepositoryService {
         operations.extend(crate::publication::OPERATIONS);
         operations.extend(crate::refs::OPERATIONS);
         operations.extend(crate::git_http::OPERATIONS);
-        let git_limits = self.repositories.runner.limits();
+        let admission = self.repositories.runner.admission.limits();
         json!({"protocol_version":1,"state_format_version":1,"artifact_format_version":1,
             "version":env!("CARGO_PKG_VERSION"),"operations":operations,
-            "limits":{"request_bytes":1048576,"response_bytes":8388608,"batch_items":100,"candidate_sources":64,
-                "connections":git_limits.max_connections,"request_admission":git_limits.max_admitted_requests,"concurrent_reads":git_limits.max_read_requests,"concurrent_mutations":git_limits.max_mutation_requests,"socket_io_workers":aq_git_protocol::SOCKET_IO_WORKERS,"cache_bytes":16777216,"cache_entries":4096,
+            "limits":{"request_bytes":1048576,"response_bytes":8388608,"batch_items":100,"candidate_sources":64,"admission":admission,
+                "connections":admission.max_connections,"request_admission":admission.max_admitted_requests,"concurrent_reads":admission.max_read_requests,"concurrent_mutations":admission.max_mutation_requests,"socket_io_workers":aq_git_protocol::SOCKET_IO_WORKERS,"cache_bytes":16777216,"cache_entries":4096,
                 "query_response_bytes":65536,"diff_patch_bytes":crate::repository::DIFF_PATCH_MAX_BYTES,
                 "diff_patch_max_paths":crate::repository::DIFF_PATCH_MAX_PATHS,"diff_patch_path_bytes":crate::repository::DIFF_PATCH_PATH_BYTES,
-                "blob_bytes":crate::repository::BLOB_MAX_BYTES,"batch_response_bytes":1048576,"git_child_waiters":git_limits.max_child_waiters,
+                "blob_bytes":crate::repository::BLOB_MAX_BYTES,"batch_response_bytes":1048576,"git_child_waiters":admission.max_child_waiters,
                 "lfs_inventory_bytes":crate::repository::LFS_INVENTORY_MAX_BYTES,"lfs_pointer_bytes":crate::lfs::LFS_POINTER_MAX_BYTES,
                 "attribute_files_per_tree":crate::lfs::MAX_ATTRIBUTE_FILES,"attribute_file_bytes":crate::lfs::MAX_ATTRIBUTE_FILE_BYTES,
                 "artifact":self.artifact_limits().map(|v|serde_json::to_value(v).unwrap_or(Value::Null)).unwrap_or_else(|e|json!({"configuration_error":e.code}))},

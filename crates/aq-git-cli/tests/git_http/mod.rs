@@ -798,7 +798,7 @@ fn a_pushed_task_branch_publishes_to_origin_and_is_deleted() {
 }
 
 #[test]
-fn periodic_gc_packs_the_repository() {
+fn periodic_gc_packs_the_repository_and_prunes_observation_refs() {
     let f = Fixture::with_limits(Some(json!({"gc_interval_secs":1,"gc_auto_objects":1})));
     let grant = f.grant();
     let work = f.clone_main("work", &grant);
@@ -830,6 +830,22 @@ fn periodic_gc_packs_the_repository() {
     wait_until(|| loose() == 0);
     assert_eq!(f.ref_show("refs/heads/aq/task-1"), oid(&head));
     f.ok(&work, &grant, &["fetch", "-q", "origin", "aq/task-1"]);
+    // The same passes leave one ref for any number of observations of one commit.
+    f.sync();
+    f.sync();
+    let observations = || {
+        git(
+            &f.pool,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/aq-git/observations",
+            ],
+        )
+        .lines()
+        .count()
+    };
+    wait_until(|| observations() == 1);
 }
 
 #[test]

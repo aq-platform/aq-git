@@ -1,20 +1,28 @@
 use super::execution::ExecutionBudget;
 use super::*;
+use crate::git::ref_locks::LiveWriter;
 pub(super) struct OwnedChild {
     child: Option<std::process::Child>,
     pub(super) pid: i32,
     group_stopped: bool,
-    /// Writes refs: stopped with SIGTERM, so Git removes its lock files, never SIGKILL.
-    writes_refs: bool,
+    /// Set for a child that writes refs: it is stopped with SIGTERM, so Git removes
+    /// its lock files, and killed only when it has not exited after `grace`.
+    writer: Option<LiveWriter>,
+    grace: Duration,
 }
 impl OwnedChild {
-    pub(super) fn new(child: std::process::Child, writes_refs: bool) -> Self {
+    pub(super) fn new(
+        child: std::process::Child,
+        writer: Option<LiveWriter>,
+        grace: Duration,
+    ) -> Self {
         let pid = child.id() as i32;
         Self {
             child: Some(child),
             pid,
             group_stopped: false,
-            writes_refs,
+            writer,
+            grace,
         }
     }
     fn exited(&self) -> Result<bool> {
@@ -40,7 +48,7 @@ impl OwnedChild {
     fn stop_group(&mut self) {
         if !self.group_stopped {
             unsafe {
-                let signal = if self.writes_refs {
+                let signal = if self.writer.is_some() {
                     libc::SIGTERM
                 } else {
                     libc::SIGKILL
@@ -50,8 +58,33 @@ impl OwnedChild {
             self.group_stopped = true;
         }
     }
+    /// Whether the child exits before `grace` ends.
+    fn exits_in_grace(&self) -> Result<bool> {
+        if self.exited()? {
+            return Ok(true);
+        }
+        let notification = ChildNotification::new(self.pid, true)?;
+        let deadline = Instant::now().checked_add(self.grace);
+        loop {
+            let mut exit = [readable(notification.fd())];
+            poll_until(&mut exit, deadline)?;
+            if self.exited()? {
+                return Ok(true);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(false);
+            }
+        }
+    }
     pub(super) fn finish(&mut self) -> Result<ExitStatus> {
         self.stop_group();
+        if self.child.is_some() && self.writer.is_some() && !self.exits_in_grace().unwrap_or(false)
+        {
+            unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+            if let Some(writer) = &mut self.writer {
+                writer.killed = true;
+            }
+        }
         let mut child = self
             .child
             .take()
@@ -287,53 +320,52 @@ impl<'a> PipePump<'a> {
     }
     fn poll(&self, notification: &ChildNotification, wake: Option<Instant>) -> Result<()> {
         let mut poll = [
-            libc::pollfd {
-                fd: notification.fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            readable(notification.fd()),
+            readable(self.stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+            readable(self.stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
             libc::pollfd {
                 fd: self.stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 events: libc::POLLOUT,
                 revents: 0,
             },
         ];
-        let timeout = wake.map(|wake| {
-            let remaining = wake.saturating_duration_since(Instant::now());
-            libc::timespec {
-                tv_sec: remaining.as_secs().min(i64::MAX as u64) as libc::time_t,
-                tv_nsec: remaining.subsec_nanos() as libc::c_long,
-            }
-        });
-        let result = unsafe {
-            libc::ppoll(
-                poll.as_mut_ptr(),
-                poll.len() as libc::nfds_t,
-                timeout.as_ref().map_or(std::ptr::null(), |t| t),
-                std::ptr::null(),
-            )
-        };
-        if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        if poll.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
-            return Err(Error::new(
-                "io_error",
-                "invalid Git pipe notification descriptor",
-            ));
-        }
-        Ok(())
+        poll_until(&mut poll, wake)
     }
+}
+fn readable(fd: i32) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+/// Waits until a descriptor is ready, `wake` passes or a signal arrives.
+fn poll_until(poll: &mut [libc::pollfd], wake: Option<Instant>) -> Result<()> {
+    let timeout = wake.map(|wake| {
+        let remaining = wake.saturating_duration_since(Instant::now());
+        libc::timespec {
+            tv_sec: remaining.as_secs().min(i64::MAX as u64) as libc::time_t,
+            tv_nsec: remaining.subsec_nanos() as libc::c_long,
+        }
+    });
+    let result = unsafe {
+        libc::ppoll(
+            poll.as_mut_ptr(),
+            poll.len() as libc::nfds_t,
+            timeout.as_ref().map_or(std::ptr::null(), |t| t),
+            std::ptr::null(),
+        )
+    };
+    if result < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if poll.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
+        return Err(Error::new(
+            "io_error",
+            "invalid Git pipe notification descriptor",
+        ));
+    }
+    Ok(())
 }
 fn next_storage_sample(budget: Option<(&Path, u64)>, next: Instant) -> Result<Instant> {
     if let Some((root, limit)) = budget
@@ -416,5 +448,36 @@ impl OutputCounts {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn a_ref_writer_that_ignores_sigterm_is_killed_and_its_locks_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("packed-refs.lock");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap '' TERM; : > packed-refs.lock; echo ready; exec tail -f /dev/null",
+            ])
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .process_group(0);
+        let writer = LiveWriter::enter(dir.path());
+        let mut child = command.spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        // SIGTERM is ignored and the lock is held once this line arrives.
+        stdout.read_exact(&mut [0; 6]).unwrap();
+        let mut owner = OwnedChild::new(child, Some(writer), Duration::ZERO);
+        assert_eq!(owner.finish().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(lock.exists());
+        drop(owner);
+        assert!(!lock.exists());
     }
 }

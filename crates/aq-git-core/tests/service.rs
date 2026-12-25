@@ -287,36 +287,40 @@ fn startup_clears_stale_ref_locks_in_every_pool() {
     assert!(pool.join("refs/heads/main").exists());
 }
 #[test]
-fn admission_limits_come_from_git_limits_with_defaults() {
+fn the_caller_hands_over_admission_limits_and_omitted_ones_have_defaults() {
     let temp = tempfile::tempdir().unwrap();
-    let service = crate::service_fixture::open(temp.path().join("default")).unwrap();
-    let limits = &service.capabilities()["limits"];
-    assert_eq!(
-        (
-            limits["concurrent_reads"].clone(),
-            limits["git_child_waiters"].clone()
-        ),
-        (json!(32), json!(64))
-    );
-    assert_eq!(service.repositories.heavy_budget.limit(), 4);
-    let root = StateRoot::open(temp.path().join("configured")).unwrap();
-    root.write_json(
-        "git_limits.json",
-        &json!({"max_read_requests":2,"max_child_waiters":3,"max_heavy_operations":1}),
-    )
-    .unwrap();
-    let service =
-        RepositoryService::from_state_root_with_git(root, crate::test_git::executable().into())
-            .unwrap();
-    let limits = &service.capabilities()["limits"];
-    assert_eq!(
-        (
-            limits["concurrent_reads"].clone(),
-            limits["git_child_waiters"].clone()
-        ),
-        (json!(2), json!(3))
-    );
+    let service = crate::service_fixture::open(temp.path().join("state")).unwrap();
+    let hand_over = |params: serde_json::Value| {
+        service.execute(Request {
+            protocol_version: 1,
+            request_id: "limits".into(),
+            operation: "service.limits".into(),
+            repository_id: None,
+            operation_id: None,
+            expected_binding_generation: None,
+            params,
+            deadline_ms: None,
+        })
+    };
+    let reported = || service.capabilities()["limits"].clone();
+    let defaults = reported()["admission"].clone();
+    assert_eq!(reported()["concurrent_reads"], 32);
     let heavy = &service.repositories.heavy_budget;
     let _held = heavy.acquire().unwrap();
+    let applied = hand_over(json!({"max_read_requests":2,"max_heavy_operations":1}))
+        .result
+        .unwrap();
+    assert_eq!(reported()["admission"], applied);
+    assert_eq!(
+        (&applied["max_read_requests"], &applied["max_child_waiters"]),
+        (&json!(2), &json!(64))
+    );
+    assert_eq!(reported()["concurrent_reads"], 2);
+    // A changed limit counts the work that already runs; 0 is no limit.
     assert_eq!(heavy.acquire().err().unwrap().code, "overloaded");
+    hand_over(json!({"max_heavy_operations":0}));
+    assert!(heavy.acquire().is_ok());
+    let refused = hand_over(json!({"max_unknown":1})).error.unwrap();
+    assert_eq!(refused.code, "invalid_request");
+    assert_eq!(hand_over(json!({})).result.unwrap(), defaults);
 }
